@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { parseFeedEntrySeasonEpisode } from '../../src/rutracker/parseFeedEntryEpisode.js';
+import {
+  parseFeedEntrySeasonEpisode,
+  parseFeedEntryRangeStart,
+} from '../../src/rutracker/parseFeedEntryEpisode.js';
 
 describe('parseFeedEntrySeasonEpisode', () => {
   it('extracts season and episode from "N сезон: M выпуск" (real feed data)', () => {
@@ -31,5 +34,24 @@ describe('parseFeedEntrySeasonEpisode', () => {
       season: null,
       episode: null,
     });
+  });
+});
+
+describe('parseFeedEntryRangeStart', () => {
+  it.each([
+    ['[Обновлено] Ставка на любовь 3 сезон 1-6 серии [2026, Реалити, WEBRip, 1080p]', 1],
+    ['Ставка на любовь 3 сезон 1-5 серии [2026, Реалити, WEBRip, 1080p]', 1],
+    ['Выжить в Стамбуле Сезон: 5 / Серии: 3-14 из 14 (Никита Снегов) [2026, ТВ-шоу]', 3],
+  ])('reads the first episode of a range: %s', (title, start) => {
+    expect(parseFeedEntryRangeStart(title)).toBe(start);
+  });
+
+  it.each([
+    'Большой куш. Бангкок 2 сезон: 5 выпуск. Выпуск от 02.08.2026. [2026, ТВ-шоу] [6.37 GB]',
+    'Погоня 2 сезон: 3 выпуск из 9 [2026, ТВ-шоу]',
+    'Милашка Бу-Бу (Сезон 1-5, серии 54 из 59) [2012–2014, Reality-TV]',
+    'Some Movie [2026, BDRip]',
+  ])('returns null when there is no explicit episode range: %s', (title) => {
+    expect(parseFeedEntryRangeStart(title)).toBeNull();
   });
 });

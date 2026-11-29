@@ -23,3 +23,35 @@ export function parseFeedEntrySeasonEpisode(rawTitle: string): FeedEntrySeasonEp
   const parsed = parseEpisodeSource(source, torrentParse);
   return { season: torrentParse.season, episode: parsed.episode };
 }
+
+// A range written next to an episode word, in either order: "1-6 серии",
+// "Серии: 3-14 из 14". Deliberately requires the word so "Сезон 1-5," and
+// bracketed year/quality tags can never be read as episodes.
+const EPISODE_RANGE_PATTERNS = [
+  /(\d{1,3})\s*[-–—]\s*(\d{1,3})\s*(?:сери|выпуск|эпизод)/i,
+  /(?:сери|выпуск|эпизод)[а-я]*\s*:?\s*(\d{1,3})\s*[-–—]\s*(\d{1,3})/i,
+];
+
+/**
+ * The first episode a feed entry's torrent contains, for seeding a
+ * `sequential` rule (expandSequential numbers the torrent's files upward
+ * from startEpisode). That is NOT what parseFeedEntrySeasonEpisode returns
+ * for a pack: it reports the *last* number in "1-6 серии" (6), which is the
+ * right answer for "what is the newest episode in this release" but made a
+ * pre-mapped 6-file pack come out as E06-E11. Returns null when the title
+ * has no explicit range, so the caller keeps using the single-episode value.
+ */
+export function parseFeedEntryRangeStart(rawTitle: string): number | null {
+  const withoutTags = rawTitle.replace(/\[[^\]]*\]/g, ' ');
+  for (const pattern of EPISODE_RANGE_PATTERNS) {
+    const match = pattern.exec(withoutTags);
+    if (match?.[1] && match[2]) {
+      const start = parseInt(match[1], 10);
+      const end = parseInt(match[2], 10);
+      if (start >= 1 && start <= end) {
+        return start;
+      }
+    }
+  }
+  return null;
+}

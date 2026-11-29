@@ -3,7 +3,10 @@ import { getFeedEntryByTopicId, markDownloaded } from '../db/repositories/feedEn
 import { upsertRule } from '../db/repositories/rulesRepo.js';
 import { upsertTorrent } from '../db/repositories/torrentsRepo.js';
 import { fetchMagnetLink } from '../rutracker/fetchMagnet.js';
-import { parseFeedEntrySeasonEpisode } from '../rutracker/parseFeedEntryEpisode.js';
+import {
+  parseFeedEntrySeasonEpisode,
+  parseFeedEntryRangeStart,
+} from '../rutracker/parseFeedEntryEpisode.js';
 import { addTorrentMagnet } from '../torbox/client.js';
 
 export type DownloadFeedEntryResult =
@@ -87,7 +90,9 @@ async function preMapIfPossible(
       season,
       numbering: 'sequential',
       sort: 'natural',
-      startEpisode: episode,
+      // The pack's first episode, not the title's last: "1-6 серии" parses as
+      // episode 6, and sequential numbering counts upward from here.
+      startEpisode: parseFeedEntryRangeStart(rawTitle) ?? episode,
       absoluteOffset: null,
       exceptions: {},
       confidence: 1.0,

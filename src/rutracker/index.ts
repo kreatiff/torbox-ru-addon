@@ -4,5 +4,6 @@ export { matchEntries, type MatchedEntry } from './matchEntries.js';
 export { fetchMagnetLink, type FetchMagnetResult } from './fetchMagnet.js';
 export {
   parseFeedEntrySeasonEpisode,
+  parseFeedEntryRangeStart,
   type FeedEntrySeasonEpisode,
 } from './parseFeedEntryEpisode.js';

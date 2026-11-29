@@ -115,6 +115,40 @@ describe.skipIf(!hasTestDb)('downloadFeedEntry pre-mapping', () => {
     expect(extractEpisodes).not.toHaveBeenCalled();
   });
 
+  it('pre-maps a multi-episode pack from its first episode, not its last ("1-6 серии" is E01-E06, not E06-E11)', async () => {
+    const title = await pool.query(
+      `insert into titles (name_ru) values ('Ставка на любовь') returning id`,
+    );
+    const titleId = title.rows[0].id as string;
+    await pool.query(
+      `insert into feed_entries (topic_id, title_id, raw_title, url, last_updated) values
+       (20, $1, '[Обновлено] Ставка на любовь 3 сезон 1-6 серии [2026, Реалити, WEBRip, 1080p]', 'https://rutracker.org/forum/viewtopic.php?t=20', now())`,
+      [titleId],
+    );
+    const hash = '1111111111111111111111111111111111111111';
+    stubFlareSolverrAndTorBox(`magnet:?xt=urn:btih:${hash.toUpperCase()}`, 777, hash);
+
+    await downloadFeedEntry(20);
+
+    await upsertFiles(
+      [1, 2, 3, 4, 5, 6].map((n) => ({
+        torrentHash: hash,
+        torboxFileId: n,
+        rawPath: `Stavka.na.lyubov.S03.${String(n).padStart(2, '0')}.mp4`,
+        size: 1_000_000_000,
+        isVideo: true,
+      })),
+    );
+    await rebuildAllMappings();
+
+    const mapping = await pool.query(
+      `select m.season, m.episode from mappings m join files f on f.id = m.file_id
+       where f.torrent_hash = $1 order by m.episode`,
+      [hash],
+    );
+    expect(mapping.rows).toEqual([1, 2, 3, 4, 5, 6].map((episode) => ({ season: 3, episode })));
+  });
+
   it('a real ingest run after pre-mapping still fetches the torrent files (regression: pre-mapped torrents were never fetched)', async () => {
     const title = await pool.query(
       `insert into titles (name_ru) values ('Большой куш') returning id`,
