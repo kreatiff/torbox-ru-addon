@@ -56,6 +56,26 @@ export async function listKnownHashes(): Promise<Set<string>> {
   return new Set(result.rows.map((r) => r.hash));
 }
 
+/** Hashes marked files-fetched that nonetheless have no `files` rows at all.
+ * markFilesFetched is also called when TorBox returned an empty list (so a
+ * torrent with genuinely nothing in it isn't retried "forever"), but TorBox
+ * also lists a torrent with `files: []` while it is still resolving metadata
+ * or caching -- which is exactly when a torrent just added from the Feed tab
+ * first shows up. Treating that first empty answer as final left those
+ * torrents with zero files permanently ("skipping proposal: no video
+ * files", and a pre-mapped rule that never materialises). Ingest re-fetches
+ * these every run until files appear; capture this BEFORE the run's fetches,
+ * same as listKnownHashes. Only a file-less torrent pays for it (one
+ * throttled per-id call per run), never one that merely lacks video files. */
+export async function listFetchedHashesWithoutFiles(): Promise<Set<string>> {
+  const result = await pool.query<{ hash: string }>(
+    `select t.hash from torrents t
+     where t.files_fetched_at is not null
+       and not exists (select 1 from files f where f.torrent_hash = t.hash)`,
+  );
+  return new Set(result.rows.map((r) => r.hash));
+}
+
 /** Marks these hashes' files as fetched (now()), so future ingest runs don't
  * re-fetch them. Call once per torrent after its file list has actually been
  * read from TorBox (mylist's inline files or the per-id ?id= fallback) —

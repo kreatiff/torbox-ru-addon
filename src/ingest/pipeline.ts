@@ -5,6 +5,7 @@ import { throttledMap } from '../torbox/rateLimit.js';
 import type { TorboxFile, TorboxTorrent } from '../torbox/schemas.js';
 import {
   listActiveUnruledTorrents,
+  listFetchedHashesWithoutFiles,
   listKnownHashes,
   markAbsentGone,
   markFilesFetched,
@@ -432,6 +433,9 @@ export async function runIngest(): Promise<IngestSummary> {
   // downloadFeedEntry's preMapIfPossible) without ever having had its files
   // fetched yet.
   const knownHashesBefore = await listKnownHashes();
+  // Known, but TorBox never gave us any files for them -- see
+  // listFetchedHashesWithoutFiles for why an empty answer isn't final.
+  const hashesWithoutFiles = await listFetchedHashesWithoutFiles();
 
   const mylist: TorboxTorrent[] = await getMylist();
   if (mylist.length === 0) {
@@ -455,8 +459,15 @@ export async function runIngest(): Promise<IngestSummary> {
   logger.info({ count: mylist.length }, 'torrents upserted');
 
   const newTorrents = mylist.filter((t) => !knownHashesBefore.has(t.hash));
-  const withInlineFiles = newTorrents.filter((t) => t.files !== undefined);
-  const needingFetch = newTorrents.filter((t) => t.files === undefined);
+  // New hashes, plus known ones that still have no files stored -- see
+  // listFetchedHashesWithoutFiles. An inline list (even an empty one) is
+  // taken at face value and re-read next run if it's still empty; only a
+  // mylist entry that omits `files` costs a per-id call.
+  const needingFiles = mylist.filter(
+    (t) => !knownHashesBefore.has(t.hash) || hashesWithoutFiles.has(t.hash),
+  );
+  const withInlineFiles = needingFiles.filter((t) => t.files !== undefined);
+  const needingFetch = needingFiles.filter((t) => t.files === undefined);
 
   let filesUpserted = 0;
 

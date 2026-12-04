@@ -162,6 +162,46 @@ describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
     expect(second.torrentsNew).toBe(0);
   });
 
+  it('keeps looking for files on a torrent that first appeared empty (still downloading) until TorBox reports some', async () => {
+    const name = 'Ставка на любовь 3 сезон 1-8 серии';
+
+    // First sighting: listed, but TorBox has no files for it yet.
+    stubTorboxApi({ mylist: [{ id: 3, hash: 'hash-c', name, files: [] }] });
+    expect((await runIngest()).filesUpserted).toBe(0);
+
+    // Still empty next run: still looked at, not treated as final. Files
+    // then arrive inline.
+    stubTorboxApi({
+      mylist: [
+        {
+          id: 3,
+          hash: 'hash-c',
+          name,
+          files: [
+            { id: 30, name: '01.mp4', size: 1_000_000_000 },
+            { id: 31, name: '02.mp4', size: 1_000_000_000 },
+          ],
+        },
+      ],
+    });
+    expect((await runIngest()).filesUpserted).toBe(2);
+
+    // Same recovery when mylist omits `files` and only the per-id call has them.
+    stubTorboxApi({ mylist: [{ id: 6, hash: 'hash-e', name, files: [] }] });
+    await runIngest();
+    stubTorboxApi({
+      mylist: [{ id: 6, hash: 'hash-e', name }],
+      byId: { 6: { id: 6, hash: 'hash-e', name, files: [{ id: 60, name: '01.mp4', size: 1 }] } },
+    });
+    const viaPerId = await runIngest();
+    expect(viaPerId.perIdFetches).toBe(1);
+    expect(viaPerId.filesUpserted).toBe(1);
+
+    // Once files exist the torrent is final again: no further fetches.
+    stubTorboxApi({ mylist: [{ id: 6, hash: 'hash-e', name }] });
+    expect((await runIngest()).perIdFetches).toBe(0);
+  });
+
   it('one torrent failing its per-id fetch does not abort the rest of the run', async () => {
     // Two torrents both need a per-id fetch (files absent from mylist).
     // hash-ok's fetch succeeds; hash-bad's `byId` entry is missing
