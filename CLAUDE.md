@@ -91,8 +91,10 @@ src/
 ui/src/
   App.tsx      shell: queries, mutations, routes, toasts, nav (Inbox / Library / Activity / System)
   inbox.ts     merges queue torrents + RuTracker feed into the Inbox list
+  library.ts   derives per-season/show status (missing, doubled, extra) for the Library
   views/       InboxView (list + inline editor host), LabellerView (the rule editor,
-               also the Library's full-page Edit), LibraryView, ActivityView (what the AI,
+               also the Library's full-page Edit), LibraryView (poster shelf) + LibraryShowView (one show:
+               seasons, episodes, sources), ActivityView (what the AI,
                you and the ingest did), HealthView (System), plus the Title and Remap modals
   types.ts     admin API shapes (mirrors src/http/routes/api/index.ts)
 ```

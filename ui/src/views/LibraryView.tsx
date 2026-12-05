@@ -1,9 +1,22 @@
 import { useState } from 'react';
-import { FolderOpen, Search, Pencil } from 'lucide-react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { AlertTriangle, CheckCircle, FolderOpen, Plus, Search } from 'lucide-react';
 import type { LibraryItem, TitleRecord } from '../types.js';
 import { LoadingState, EmptyState } from '../components/states.js';
+import {
+  matchesLibraryFilter,
+  seasonRangeLabel,
+  summariseShow,
+  type LibraryFilter,
+  type ShowStatus,
+} from '../library.js';
+import { LibraryShowView } from './LibraryShowView.js';
 
 // --- LIBRARY VIEW ---
+// A shelf of posters answers "what do I have, and is any of it wrong?" at a
+// glance. Everything about one show (seasons, episodes, which torrents feed
+// them, remapping) lives one tap deeper at /library/:id instead of being
+// crammed into every card.
 interface LibraryViewProps {
   library: LibraryItem[];
   isLoading: boolean;
@@ -12,50 +25,94 @@ interface LibraryViewProps {
   onAddTitle: () => void;
   onEditTitle: (title: TitleRecord) => void;
 }
-export function LibraryView({
-  library,
-  isLoading,
-  onEditRule,
-  onRemapRule,
-  onAddTitle,
-  onEditTitle,
-}: LibraryViewProps) {
-  const [filter, setFilter] = useState('');
 
-  if (isLoading) return <LoadingState label="Loading library grid..." />;
+const STATUS_CHIP: Record<ShowStatus, { label: string; className: string } | null> = {
+  complete: { label: 'Complete', className: 'success' },
+  incomplete: null, // filled in per show with the missing count
+  check: { label: 'Check', className: 'attention' },
+  empty: { label: 'No episodes', className: 'neutral' },
+};
 
-  const normalisedFilter = filter.trim().toLowerCase();
-  const filteredLibrary =
-    normalisedFilter.length === 0
-      ? library
-      : library.filter(
-          (show) =>
-            show.nameRu.toLowerCase().includes(normalisedFilter) ||
-            show.nameEn?.toLowerCase().includes(normalisedFilter),
-        );
+const FILTERS: { id: LibraryFilter; label: string }[] = [
+  { id: 'all', label: 'All shows' },
+  { id: 'incomplete', label: 'Incomplete' },
+  { id: 'check', label: 'Needs a look' },
+];
+
+export function LibraryView(props: LibraryViewProps) {
+  const { library, isLoading, onAddTitle } = props;
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<LibraryFilter>('all');
+
+  if (isLoading) return <LoadingState label="Loading library..." />;
+
+  const selected = id ? library.find((s) => s.id === id) : undefined;
+  if (id) {
+    if (!selected) {
+      return (
+        <div className="view-body">
+          <EmptyState
+            icon={FolderOpen}
+            iconColor="var(--text-dim)"
+            title="Show not found"
+            description="It may have been removed."
+          />
+          <p style={{ textAlign: 'center' }}>
+            <button className="btn btn-primary" onClick={() => navigate('/library')}>
+              Back to Library
+            </button>
+          </p>
+        </div>
+      );
+    }
+    return (
+      <LibraryShowView
+        key={selected.id}
+        show={selected}
+        onBack={() => navigate('/library')}
+        onEditRule={props.onEditRule}
+        onRemapRule={props.onRemapRule}
+        onEditTitle={props.onEditTitle}
+      />
+    );
+  }
+
+  const rows = library.map((show) => ({ show, summary: summariseShow(show) }));
+  const counts = {
+    all: rows.length,
+    incomplete: rows.filter((r) => matchesLibraryFilter(r.summary.status, 'incomplete')).length,
+    check: rows.filter((r) => matchesLibraryFilter(r.summary.status, 'check')).length,
+  };
+  const q = query.trim().toLowerCase();
+  const visible = rows.filter(
+    (r) =>
+      matchesLibraryFilter(r.summary.status, filter) &&
+      (q === '' ||
+        r.show.nameRu.toLowerCase().includes(q) ||
+        (r.show.nameEn?.toLowerCase().includes(q) ?? false) ||
+        r.show.aliases.some((a) => a.toLowerCase().includes(q))),
+  );
 
   return (
     <>
       <div className="view-header">
-        <h2>Seeded & Mapped Library</h2>
+        <h2>Library</h2>
         <div className="view-header-actions" style={{ gap: '8px' }}>
-          <div style={{ position: 'relative' }}>
-            <Search
-              size={14}
-              color="var(--text-dim)"
-              style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)' }}
-            />
+          <div className="search-field">
+            <Search size={14} aria-hidden="true" />
             <input
-              type="text"
-              placeholder="Filter by show name..."
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
+              type="search"
+              placeholder="Search shows"
+              aria-label="Search shows"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
               className="filter-input"
-              style={{ paddingLeft: '28px' }}
             />
           </div>
           <button className="btn btn-primary" onClick={onAddTitle}>
-            Add Title
+            <Plus size={14} /> Add show
           </button>
         </div>
       </div>
@@ -65,198 +122,61 @@ export function LibraryView({
             icon={FolderOpen}
             iconColor="var(--text-dim)"
             title="Library is empty"
-            description='Shows will appear here once torrents in the Queue are mapped, or click "Add Title" above to add one by hand.'
+            description='Shows appear here once torrents in the Inbox are accepted, or use "Add show" to add one by hand.'
           />
-        ) : filteredLibrary.length === 0 ? (
-          <p className="panel-empty">No shows match "{filter}".</p>
         ) : (
-          <div className="library-grid">
-            {filteredLibrary.map((show) => (
-              <div key={show.id} className="library-card">
-                <div className="library-card-header">
-                  {show.posterUrl ? (
-                    <img src={show.posterUrl} alt="" className="library-card-poster" />
-                  ) : (
-                    <div
-                      className="library-card-poster"
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        backgroundColor: 'var(--bg-surface-elevated)',
-                      }}
-                    >
-                      <FolderOpen size={24} color="var(--text-dim)" />
-                    </div>
-                  )}
-                  <div className="library-card-title-info" style={{ flex: 1, minWidth: 0 }}>
-                    <h3>{show.nameRu}</h3>
-                    <span style={{ display: 'block' }}>{show.nameEn}</span>
-                    <span style={{ fontSize: '11px', color: 'var(--text-dim)' }}>
-                      {show.year ?? 'N/A'}
-                    </span>
-                    <div
-                      style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginTop: '4px' }}
-                    >
-                      {show.imdbId ? (
-                        <span className="badge neutral" style={{ fontSize: '10px' }}>
-                          imdb:{show.imdbId}
-                        </span>
-                      ) : null}
-                      {show.tmdbId ? (
-                        <span className="badge neutral" style={{ fontSize: '10px' }}>
-                          tmdb:{show.tmdbId}
-                        </span>
-                      ) : null}
-                      {show.tvdbId ? (
-                        <span className="badge neutral" style={{ fontSize: '10px' }}>
-                          tvdb:{show.tvdbId}
-                        </span>
-                      ) : null}
-                      {!show.imdbId && !show.tmdbId && !show.tvdbId ? (
-                        <span className="badge attention" style={{ fontSize: '10px' }}>
-                          No Provider ID
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                  <button
-                    className="icon-btn icon-btn-neutral"
-                    style={{ alignSelf: 'flex-start' }}
-                    title="Edit name, year, posters, aliases and provider ids"
-                    onClick={() =>
-                      onEditTitle({
-                        id: show.id,
-                        nameRu: show.nameRu,
-                        nameEn: show.nameEn,
-                        year: show.year,
-                        posterUrl: show.posterUrl,
-                        kinopoiskPosterUrl: show.kinopoiskPosterUrl,
-                        aliases: show.aliases,
-                        imdbId: show.imdbId,
-                        tmdbId: show.tmdbId,
-                        tvdbId: show.tvdbId,
-                      })
-                    }
-                  >
-                    <Pencil size={14} />
-                  </button>
-                </div>
-
-                <div className="library-card-seasons">
-                  {show.seasons.map((season) => {
-                    const totalCount = season.totalEpisodesCount ?? 0;
-
-                    // Build a sparse array representing episode boxes
-                    const maxEp = Math.max(
-                      totalCount,
-                      season.episodes.reduce((max: number, curr) => Math.max(max, curr.episode), 0),
-                    );
-
-                    const boxes = [];
-                    for (let ep = 1; ep <= maxEp; ep++) {
-                      const match = season.episodes.find((e) => e.episode === ep);
-                      const state = !match ? 'empty' : match.count > 1 ? 'duplicate' : 'mapped';
-                      const tooltipText = !match
-                        ? `Episode ${ep} (Missing)`
-                        : match.count > 1
-                          ? `Episode ${ep} (${match.count} files matched: ${match.files.join(', ')})`
-                          : `Episode ${ep} (Matched: ${match.files[0]})`;
-
-                      boxes.push(
-                        <div key={ep} className={`episode-box ${state}`} data-tooltip={tooltipText}>
-                          {ep}
-                        </div>,
-                      );
-                    }
-
-                    return (
-                      <div
-                        key={season.seasonNumber}
-                        style={{
-                          borderBottom: '1px solid rgba(255,255,255,0.03)',
-                          paddingBottom: '8px',
-                        }}
-                      >
-                        <div className="season-row">
-                          <strong>Season {season.seasonNumber}</strong>
-                          <span style={{ color: 'var(--text-muted)' }}>
-                            {season.mappedEpisodesCount} / {season.totalEpisodesCount ?? '?'} ep
-                          </span>
-                        </div>
-                        <div className="episode-grid">{boxes}</div>
-                        {season.rules.length > 0 && (
-                          <div
-                            style={{
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: '4px',
-                              marginTop: '8px',
-                            }}
-                          >
-                            {season.rules.map((rule) => (
-                              <div
-                                key={rule.id}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  gap: '8px',
-                                  flexWrap: 'wrap',
-                                }}
-                              >
-                                <span
-                                  className="mono"
-                                  title={rule.torrentName ?? rule.torrentHash}
-                                  style={{
-                                    fontSize: '11px',
-                                    color: 'var(--text-dim)',
-                                    minWidth: 0,
-                                    maxWidth: '100%',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap',
-                                  }}
-                                >
-                                  {rule.torrentHash.substring(0, 8)}
-                                  {rule.torrentName ? ` ${rule.torrentName}` : ''}
-                                </span>
-                                <span className="badge neutral" style={{ fontSize: '10px' }}>
-                                  {rule.numbering}
-                                </span>
-                                <span style={{ marginLeft: 'auto', display: 'flex', gap: '6px' }}>
-                                  <button
-                                    className="btn btn-secondary"
-                                    style={{ padding: '2px 8px', fontSize: '11px' }}
-                                    title="Fix which season/episode individual files play as"
-                                    onClick={() =>
-                                      onRemapRule(
-                                        rule.torrentHash,
-                                        rule.id,
-                                        `${show.nameRu} S${season.seasonNumber}`,
-                                      )
-                                    }
-                                  >
-                                    Remap files
-                                  </button>
-                                  <button
-                                    className="btn btn-secondary"
-                                    style={{ padding: '2px 8px', fontSize: '11px' }}
-                                    onClick={() => onEditRule(rule.torrentHash, rule.id)}
-                                  >
-                                    Edit
-                                  </button>
-                                </span>
-                              </div>
-                            ))}
+          <>
+            <div className="filter-chips" role="group" aria-label="Filter shows">
+              {FILTERS.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  className={`filter-chip ${filter === f.id ? 'active' : ''}`}
+                  aria-pressed={filter === f.id}
+                  onClick={() => setFilter(f.id)}
+                >
+                  {f.label} <span>{counts[f.id]}</span>
+                </button>
+              ))}
+            </div>
+            {visible.length === 0 ? (
+              <p className="panel-empty">Nothing matches.</p>
+            ) : (
+              <ul className="shelf">
+                {visible.map(({ show, summary }) => {
+                  const chip =
+                    summary.status === 'incomplete'
+                      ? { label: `${summary.missing} missing`, className: 'info' }
+                      : STATUS_CHIP[summary.status];
+                  const poster = show.posterUrl ?? show.kinopoiskPosterUrl;
+                  return (
+                    <li key={show.id}>
+                      <Link to={`/library/${show.id}`} className="shelf-tile">
+                        {poster ? (
+                          <img src={poster} alt="" className="shelf-poster" loading="lazy" />
+                        ) : (
+                          <div className="shelf-poster shelf-poster-empty" aria-hidden="true">
+                            {show.nameRu.slice(0, 1)}
                           </div>
                         )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-          </div>
+                        <span className="shelf-name">{show.nameRu}</span>
+                        <span className="shelf-meta">
+                          {seasonRangeLabel(summary.seasons)} · {summary.mapped} ep
+                        </span>
+                        {chip && (
+                          <span className={`badge ${chip.className} shelf-chip`}>
+                            {summary.status === 'complete' && <CheckCircle size={11} />}
+                            {summary.status === 'check' && <AlertTriangle size={11} />}
+                            {chip.label}
+                          </span>
+                        )}
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </>
         )}
       </div>
     </>

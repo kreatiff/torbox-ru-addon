@@ -251,3 +251,13 @@ Not done: the per-rule "Remap files" dialog and the editor's per-file overrides 
 | --- | --- |
 | **`verifySession` redirects a logged-out `GET` that accepts `text/html` to `/auth/google?next=<original url>`**; every other unauthenticated request keeps the JSON 401. | The Discord download link is a plain browser navigation and used to dead-end on `{"error":"Unauthorized"}`. The admin UI's `fetch` calls never ask for HTML and rely on the 401 to show their own login screen, and a POST must not be replayed after a redirect. |
 | **`next` is stored in the session as `returnTo`, accepted only if it is a same-site absolute path** (starts with `/`, not `//`, no backslash), and consumed in the OAuth callback. | Anything else would make login an open redirect. Consuming it once stops a later plain login from replaying an old link. The download itself is idempotent, so landing on it after login is safe. |
+
+## Library: poster shelf, one page per show
+
+| Decision | Why |
+| --- | --- |
+| **`/library` is a poster shelf; `/library/:id` is the show page.** Old cards (poster, three provider ids, every season's tiny squares, every rule's hash and two buttons, all in one tall column per show) are gone. | The card answered no question quickly. The shelf answers "what do I have and is any of it wrong", the show page answers "which episodes, from which torrent". Same layout on phone and desktop, two tiles per row on a phone. |
+| **Status is derived in `ui/src/library.ts`**: *Complete*, *N missing*, *Check* (a doubled or extra episode), *No episodes*. Missing is only claimed when the provider season total is known. | The API's `mappedEpisodesCount` can exceed the season total (the old "13 / 12 ep"), which is a data problem, not an episode count. Counting distinct mapped episodes and flagging doubles/extras says what is actually wrong. Missing is informational (blue) because a season still airing legitimately has gaps; only doubled/extra is amber. |
+| **Episodes are 48px tappable squares; tapping one shows its file(s) underneath.** | Replaces hover tooltips, which do not exist on touch, and 14px squares that are not hittable. |
+| **Rules are listed as torrent name, numbering label and "Set by you / Automatic"**; the hash is only in a tooltip. Buttons are "Fix files" (remap) and "Edit rule". | Eight-character hashes meant nothing to a person. The numbering label reuses the Labeller's plain-language names (`ui/src/numbering.ts`). |
+| **The show page opens on the season that needs a look**, otherwise the newest. | The first thing seen should be the problem, if there is one. |

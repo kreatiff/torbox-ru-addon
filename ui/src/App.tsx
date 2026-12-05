@@ -597,7 +597,7 @@ function AdminApp() {
             }
           />
           <Route
-            path="/library"
+            path="/library/:id?"
             element={
               <LibraryView
                 library={library}
