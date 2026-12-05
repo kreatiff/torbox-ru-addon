@@ -43,6 +43,12 @@ export function LibraryShowView({ show, onBack, onEditRule, onRemapRule, onEditT
   const [picked, setPicked] = useState<number | null>(null);
 
   const season = summary.seasons.find((s) => s.number === seasonNo) ?? initial;
+  const ruleNames = new Map(
+    (season?.season.rules ?? []).map((r) => [
+      r.id,
+      r.torrentName ?? `torrent ${r.torrentHash.slice(0, 8)}`,
+    ]),
+  );
   const pickedCell = season?.cells.find((c) => c.episode === picked) ?? null;
   const poster = show.posterUrl ?? show.kinopoiskPosterUrl;
   const providers = [
@@ -172,9 +178,15 @@ export function LibraryShowView({ show, onBack, onEditRule, onRemapRule, onEditT
                     <strong>
                       Episode {pickedCell.episode}: {stateLabel(pickedCell)}
                     </strong>
-                    {pickedCell.files.map((f) => (
-                      <span key={f} className="mono ep-file">
-                        {f}
+                    {pickedCell.sources.map((src, i) => (
+                      // Index key on purpose: two torrents can carry
+                      // identically named files, so the path is not unique and
+                      // duplicate keys made React keep stale rows.
+                      <span key={i} className="ep-source">
+                        <span className="mono ep-file">{src.path}</span>
+                        <span className="ep-from">
+                          from {ruleNames.get(src.ruleId) ?? 'an unknown torrent'}
+                        </span>
                       </span>
                     ))}
                   </>

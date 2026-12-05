@@ -2480,3 +2480,16 @@ textarea:focus {
     min-height: 44px;
   }
 }
+
+.ep-source {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 0;
+  border-top: 1px solid var(--border-subtle);
+}
+.ep-from {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}

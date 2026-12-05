@@ -768,7 +768,14 @@ describe.skipIf(!hasTestDb)('GET /api/library (real Postgres)', () => {
     expect(body[0].nameRu).toBe('Show');
     expect(body[0].seasons).toHaveLength(1);
     expect(body[0].seasons[0].mappedEpisodesCount).toBe(1);
-    expect(body[0].seasons[0].episodes).toEqual([{ episode: 1, count: 1, files: ['01.mp4'] }]);
+    expect(body[0].seasons[0].episodes).toEqual([
+      {
+        episode: 1,
+        count: 1,
+        files: ['01.mp4'],
+        sources: [{ path: '01.mp4', ruleId: rule.rows[0].id }],
+      },
+    ]);
     expect(body[0].seasons[0].rules).toEqual([
       {
         id: rule.rows[0].id,
@@ -1818,6 +1825,50 @@ describe('Admin API - login redirect for browser navigations', () => {
       const cookie = String(res.headers['set-cookie'] ?? '');
       expect(cookie).toContain('session=');
     }
+    await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('GET /api/library duplicate paths (real Postgres)', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  it('tells apart two torrents whose files share a path, by rule', async () => {
+    const title = await pool.query(`insert into titles (name_ru) values ('Show') returning id`);
+    const titleId = title.rows[0].id as string;
+    const ruleIds: string[] = [];
+    for (const [i, hash] of ['ha', 'hb'].entries()) {
+      await pool.query(
+        `insert into torrents (hash, torbox_id, raw_name_at_ingest, last_seen)
+         values ($1, $2, $3, now())`,
+        [hash, 2000 + i, `Show ep ${i}`],
+      );
+      const rule = await pool.query(
+        `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, confidence, source)
+         values ($1, $2, 3, 'sequential', 'natural', 1, 1.0, 'manual') returning id`,
+        [hash, titleId],
+      );
+      ruleIds.push(rule.rows[0].id as string);
+      const file = await pool.query(
+        `insert into files (torrent_hash, torbox_file_id, raw_path, size, is_video)
+         values ($1, 1, 'Show/Season 3/Show - s03e01.mp4', 100, true) returning id`,
+        [hash],
+      );
+      await pool.query(
+        `insert into mappings (file_id, title_id, season, episode, rule_id) values ($1, $2, 3, 1, $3)`,
+        [file.rows[0].id, titleId, rule.rows[0].id],
+      );
+    }
+    const app = await build();
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/library',
+      headers: { cookie: makeSessionCookie(app) },
+    });
+    const ep = res.json()[0].seasons[0].episodes[0];
+    expect(ep.count).toBe(2);
+    expect(ep.sources.map((s: { ruleId: string }) => s.ruleId).sort()).toEqual([...ruleIds].sort());
     await app.close();
   });
 });

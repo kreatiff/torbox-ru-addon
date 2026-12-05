@@ -811,7 +811,8 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
           t.seasons.map(async (s) => {
             // Find all mappings for this show & season
             const mappingsResult = await pool.query(
-              `select m.episode, count(m.file_id) as file_count, json_agg(f.raw_path) as files
+              `select m.episode, count(m.file_id) as file_count, json_agg(f.raw_path) as files,
+                      json_agg(json_build_object('path', f.raw_path, 'ruleId', m.rule_id)) as sources
                from mappings m
                join files f on f.id = m.file_id
                where m.title_id = $1 and m.season = $2
@@ -824,6 +825,11 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
               episode: parseInt(row.episode, 10),
               count: parseInt(row.file_count, 10),
               files: row.files,
+              // Which rule put each file here. When two torrents carry
+              // identically named files, the path alone cannot say which
+              // mapping is which, and that is exactly the case a human needs
+              // to untangle.
+              sources: row.sources as { path: string; ruleId: string }[],
             }));
 
             // Query all rules for this title + season across all torrents

@@ -11,6 +11,7 @@ export interface EpisodeCell {
   episode: number;
   state: EpisodeState;
   files: string[];
+  sources: { path: string; ruleId: string }[];
 }
 
 export interface SeasonSummary {
@@ -53,7 +54,7 @@ export function summariseSeason(season: LibrarySeason): SeasonSummary {
       // Without a known total there is no "should have been there".
       if (total !== null) {
         missing.push(ep);
-        cells.push({ episode: ep, state: 'missing', files: [] });
+        cells.push({ episode: ep, state: 'missing', files: [], sources: [] });
       }
       continue;
     }
@@ -65,7 +66,7 @@ export function summariseSeason(season: LibrarySeason): SeasonSummary {
       state = 'extra';
       extras.push(ep);
     }
-    cells.push({ episode: ep, state, files: hit.files });
+    cells.push({ episode: ep, state, files: hit.files, sources: hit.sources });
   }
   return {
     number: season.seasonNumber,

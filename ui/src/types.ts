@@ -162,6 +162,7 @@ export interface LibraryEpisode {
   episode: number;
   count: number;
   files: string[];
+  sources: { path: string; ruleId: string }[];
 }
 
 export interface LibraryRule {
