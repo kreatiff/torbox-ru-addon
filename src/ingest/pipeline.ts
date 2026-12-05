@@ -36,7 +36,7 @@ import {
   formatEpisodeRange,
   type ProcessedEpisodeNotification,
 } from '../notify/discord.js';
-import { logActivity } from '../db/repositories/activityLogRepo.js';
+import { logActivity, pruneActivity } from '../db/repositories/activityLogRepo.js';
 import { proposeRule, COMMIT_CONFIDENCE } from '../resolve/proposeRule.js';
 import { upsertRule, listQueuedProviderMismatchRules } from '../db/repositories/rulesRepo.js';
 import type { RuleException } from '../resolve/types.js';
@@ -319,8 +319,19 @@ async function retryQueuedProviderMismatches(): Promise<QueuedRetryResult> {
         const episodeList = [...episodes];
         notifications.push({ titleName: title.nameRu, season, episodes: episodeList });
         await logActivity(
-          'torbox',
+          'system',
           `${title.nameRu} — ${formatEpisodeRange(season, episodeList)} processed and added to the library (was queued waiting on TMDB).`,
+          {
+            kind: 'auto_mapped',
+            data: {
+              titleId: title.id,
+              titleName: title.nameRu,
+              season,
+              episodes: episodeList.sort((a, b) => a - b),
+              hash: rule.torrentHash,
+              via: 'tmdb_catch_up',
+            },
+          },
         );
       }
     } catch (err) {
@@ -398,6 +409,10 @@ export async function pollFeed(): Promise<PollFeedResult> {
       await logActivity(
         'rutracker',
         titleName ? `Matched "${entry.rawTitle}" to ${titleName}.` : `Matched "${entry.rawTitle}".`,
+        {
+          kind: 'feed_matched',
+          data: { topicId: entry.topicId, titleId: entry.titleId, rawTitle: entry.rawTitle },
+        },
       );
     }
 
@@ -459,6 +474,25 @@ export async function runIngest(): Promise<IngestSummary> {
   logger.info({ count: mylist.length }, 'torrents upserted');
 
   const newTorrents = mylist.filter((t) => !knownHashesBefore.has(t.hash));
+  if (newTorrents.length > 0) {
+    // One summary line per run, not one per torrent: a first sync of a big
+    // TorBox library would otherwise bury everything else in the log. The
+    // names are capped for the same reason; the full list is not needed to
+    // know what arrived.
+    const shown = newTorrents.slice(0, 5).map((t) => t.name);
+    const more = newTorrents.length - shown.length;
+    await logActivity(
+      'torbox',
+      `Fetched ${newTorrents.length} new torrent${newTorrents.length === 1 ? '' : 's'} from TorBox: ${shown.join('; ')}${more > 0 ? ` and ${more} more` : ''}.`,
+      {
+        kind: 'torrents_fetched',
+        data: {
+          count: newTorrents.length,
+          torrents: newTorrents.slice(0, 20).map((t) => ({ hash: t.hash, name: t.name })),
+        },
+      },
+    );
+  }
   // New hashes, plus known ones that still have no files stored -- see
   // listFetchedHashesWithoutFiles. An inline list (even an empty one) is
   // taken at face value and re-read next run if it's still empty; only a
@@ -593,8 +627,20 @@ export async function runIngest(): Promise<IngestSummary> {
               const episodeList = [...episodes];
               processedForNotification.push({ titleName, season, episodes: episodeList });
               await logActivity(
-                'torbox',
-                `${titleName} — ${formatEpisodeRange(season, episodeList)} processed and added to the library.`,
+                'ai',
+                `${titleName} — ${formatEpisodeRange(season, episodeList)} detected by AI and added to the library.`,
+                {
+                  kind: 'auto_mapped',
+                  data: {
+                    titleId: resolution?.title.id ?? null,
+                    titleName,
+                    season,
+                    episodes: episodeList.sort((a, b) => a - b),
+                    hash: torrent.hash,
+                    confidence: proposal.confidence,
+                    via: 'llm',
+                  },
+                },
               );
             }
           } catch (err) {
@@ -606,6 +652,24 @@ export async function runIngest(): Promise<IngestSummary> {
           }
         } else {
           proposalsQueued++;
+          await logActivity(
+            'ai',
+            `Needs your review: "${torrent.rawNameAtIngest}"${
+              resolution ? ` (looks like ${resolution.title.nameRu})` : ''
+            }.`,
+            {
+              kind: 'queued_for_review',
+              data: {
+                hash: torrent.hash,
+                rawName: torrent.rawNameAtIngest,
+                titleId: resolution?.title.id ?? null,
+                titleName: resolution?.title.nameRu ?? null,
+                season: proposal.season,
+                reason: proposal.queueReason,
+                confidence: proposal.confidence,
+              },
+            },
+          );
         }
       } catch (err) {
         logger.warn({ err, hash: torrent.hash }, 'failed to persist auto-proposed rule');
@@ -644,6 +708,9 @@ export async function runIngest(): Promise<IngestSummary> {
       'mappings reconciled for existing rules',
     );
   }
+
+  // Retention: see pruneActivity. Cheap, indexed on `at`, and never throws.
+  await pruneActivity();
 
   const summary: IngestSummary = {
     webdavRefreshed,
@@ -686,9 +753,21 @@ export function runIngestDeduped(): Promise<IngestSummary> {
   if (ingestInFlight) {
     return ingestInFlight;
   }
-  ingestInFlight = runIngest().finally(() => {
-    ingestInFlight = null;
-  });
+  ingestInFlight = runIngest()
+    .catch(async (err: unknown) => {
+      // The scheduler only writes this to the server log, which nobody
+      // watches. Surface it where the admin looks, then rethrow so callers
+      // still see the failure.
+      await logActivity(
+        'system',
+        `Ingest run failed: ${err instanceof Error ? err.message : String(err)}`,
+        { kind: 'ingest_failed', data: {} },
+      );
+      throw err;
+    })
+    .finally(() => {
+      ingestInFlight = null;
+    });
   return ingestInFlight;
 }
 

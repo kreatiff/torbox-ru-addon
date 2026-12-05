@@ -18,8 +18,10 @@ import {
   listMappedEpisodeKeys,
   deleteTorrent,
   deleteGoneTorrents,
-  listRecentActivity,
+  listActivity,
+  logActivity,
 } from '../../../db/repositories/index.js';
+import { formatEpisodeRange } from '../../../notify/discord.js';
 import { toConflictError } from '../../../db/errors.js';
 import { searchTitles, fetchExternalIds, resolveTitleIds } from '../../../metadata/tmdb.js';
 import { getOrRefreshProviderSeason } from '../../../metadata/providerSeasonCache.js';
@@ -35,6 +37,11 @@ import { findNonRussianTitles, deleteTitleWithRules } from '../../../library/non
 
 const activityQuerySchema = z.object({
   limit: z.coerce.number().int().positive().optional(),
+  // Comma-separated, e.g. ?kinds=auto_mapped,queued_for_review
+  kinds: z
+    .string()
+    .optional()
+    .transform((v) => (v ? v.split(',').filter(Boolean) : undefined)),
 });
 
 const feedQuerySchema = z.object({
@@ -313,12 +320,26 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     await deleteTorrent(hash);
+    await logActivity('human', `Removed gone torrent "${torrent.rawNameAtIngest}".`, {
+      kind: 'torrents_purged',
+      data: { count: 1, hash },
+    });
     return { success: true };
   });
 
   // POST /api/torrents/purge-gone - Bulk-delete every gone torrent.
   app.post('/torrents/purge-gone', async (_request, _reply) => {
     const deletedCount = await deleteGoneTorrents();
+    if (deletedCount > 0) {
+      await logActivity(
+        'human',
+        `Purged ${deletedCount} gone torrent${deletedCount === 1 ? '' : 's'}.`,
+        {
+          kind: 'torrents_purged',
+          data: { count: deletedCount },
+        },
+      );
+    }
     return { success: true, deletedCount };
   });
 
@@ -674,7 +695,29 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     // clearly and let the rule get picked up by the next full ingest's
     // rebuildAllMappings(), which already tolerates per-rule failures.
     try {
-      await rebuildMappingsForRule(rule.id);
+      const mappings = await rebuildMappingsForRule(rule.id);
+      const title = await getTitleById(titleId);
+      const titleName = title?.nameRu ?? 'Unknown show';
+      const bySeason = new Map<number, number[]>();
+      for (const m of mappings)
+        bySeason.set(m.season, [...(bySeason.get(m.season) ?? []), m.episode]);
+      if (bySeason.size === 0) {
+        await logActivity('human', `Saved rule for ${titleName} (no episodes mapped).`, {
+          kind: 'rule_saved',
+          data: { titleId, titleName, hash: body.torrentHash, season: body.season, episodes: [] },
+        });
+      }
+      for (const [season, eps] of bySeason) {
+        const episodes = [...new Set(eps)].sort((a, b) => a - b);
+        await logActivity(
+          'human',
+          `You mapped ${titleName} — ${formatEpisodeRange(season, episodes)}.`,
+          {
+            kind: 'rule_saved',
+            data: { titleId, titleName, hash: body.torrentHash, season, episodes },
+          },
+        );
+      }
     } catch (err) {
       app.log.error({ err, ruleId: rule.id }, 'Failed to rebuild mappings for saved rule');
       return reply.code(207).send({
@@ -899,8 +942,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     if (!parsed.success) {
       return reply.code(400).send({ error: 'limit must be a positive integer' });
     }
-    const entries = await listRecentActivity(parsed.data.limit);
-    return entries;
+    return listActivity({ limit: parsed.data.limit, kinds: parsed.data.kinds });
   });
 
   // GET /api/feed - RuTracker feed entries matched against the library

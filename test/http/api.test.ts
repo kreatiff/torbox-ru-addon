@@ -1724,3 +1724,53 @@ describe('POST /api/ingest/run', () => {
 afterAll(async () => {
   if (hasTestDb) await pool.end();
 });
+
+describe.skipIf(!hasTestDb)('GET /api/activity kinds filter (real Postgres)', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  it('returns kind and data, and narrows by ?kinds=', async () => {
+    await pool.query(
+      `insert into activity_log (source, kind, message, data) values
+        ('ai', 'auto_mapped', 'mapped', '{"season":1,"episodes":[1]}'),
+        ('torbox', 'torrents_fetched', 'fetched', null)`,
+    );
+    const app = await build();
+    const cookie = makeSessionCookie(app);
+    const all = await app.inject({ method: 'GET', url: '/api/activity', headers: { cookie } });
+    expect(all.json()).toHaveLength(2);
+    const filtered = await app.inject({
+      method: 'GET',
+      url: '/api/activity?kinds=auto_mapped',
+      headers: { cookie },
+    });
+    expect(filtered.json()).toMatchObject([
+      { source: 'ai', kind: 'auto_mapped', data: { season: 1, episodes: [1] } },
+    ]);
+    await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('activity logging from admin actions (real Postgres)', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  it('POST /api/torrents/purge-gone logs how many were purged', async () => {
+    await pool.query(
+      `insert into torrents (hash, torbox_id, raw_name_at_ingest, current_name, status, last_seen)
+       values ('h1', 1, 'Gone', 'Gone', 'gone', now())`,
+    );
+    const app = await build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/torrents/purge-gone',
+      headers: { cookie: makeSessionCookie(app) },
+    });
+    expect(res.statusCode).toBe(200);
+    const rows = await pool.query(`select source, kind, data from activity_log`);
+    expect(rows.rows).toEqual([{ source: 'human', kind: 'torrents_purged', data: { count: 1 } }]);
+    await app.close();
+  });
+});

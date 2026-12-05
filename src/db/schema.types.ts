@@ -138,12 +138,16 @@ export const feedEntryRowSchema = z.object({
 });
 export type FeedEntryRow = z.infer<typeof feedEntryRowSchema>;
 
-export const activityLogSourceSchema = z.enum(['torbox', 'rutracker']);
+// Who did it, not which system it touched: 'ai' = an LLM decision, 'human' =
+// an admin action, 'system' = housekeeping and failures.
+export const activityLogSourceSchema = z.enum(['torbox', 'rutracker', 'ai', 'human', 'system']);
 
 export const activityLogRowSchema = z.object({
   id: z.number().int(),
   source: activityLogSourceSchema,
+  kind: z.string(),
   message: z.string(),
+  data: z.record(z.string(), z.unknown()).nullable(),
   at: z.date(),
 });
 export type ActivityLogRow = z.infer<typeof activityLogRowSchema>;

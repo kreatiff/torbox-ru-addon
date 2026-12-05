@@ -2298,3 +2298,73 @@ textarea:focus {
   color: var(--text-main);
   font-weight: 600;
 }
+
+/* Activity page */
+.activity-day {
+  margin-top: 20px;
+}
+.activity-day-label {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+.activity-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  overflow: hidden;
+}
+.activity-row {
+  display: flex;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.activity-row:last-child {
+  border-bottom: 0;
+}
+.activity-icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-main);
+  color: var(--text-dim);
+}
+.activity-icon.tone-success {
+  color: var(--success, #9be04a);
+}
+.activity-icon.tone-info {
+  color: var(--accent, #4da3ff);
+}
+.activity-icon.tone-warning {
+  color: #f0b429;
+}
+.activity-icon.tone-danger {
+  color: #ff6b6b;
+}
+.activity-body {
+  min-width: 0;
+}
+.activity-message {
+  font-size: 14px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.activity-meta {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.activity-meta a {
+  color: var(--accent, #4da3ff);
+}

@@ -20,6 +20,7 @@ import {
   Inbox,
   FolderOpen,
   Activity,
+  History,
   CheckCircle,
   AlertTriangle,
   X,
@@ -36,7 +37,6 @@ import type {
   LibraryItem,
   TorrentDetails,
   HealthData,
-  ActivityEntry,
   FeedItem,
   SaveRuleBody,
   SaveRuleResponse,
@@ -54,6 +54,7 @@ import { InboxView } from './views/InboxView.js';
 import { LabellerView } from './views/LabellerView.js';
 import { LibraryView } from './views/LibraryView.js';
 import { HealthView } from './views/HealthView.js';
+import { ActivityView } from './views/ActivityView.js';
 import { TitleFormModal } from './views/TitleFormModal.js';
 import { RemapFilesModal } from './views/RemapFilesModal.js';
 
@@ -66,7 +67,7 @@ const queryClient = new QueryClient({
   },
 });
 
-type TabId = 'inbox' | 'library' | 'system';
+type TabId = 'inbox' | 'library' | 'activity' | 'system';
 
 // Old bookmarks and links used /admin/?tab=library, and before that separate
 // paths for the retired Queue / Feed / Health tabs. All of them still land
@@ -79,6 +80,7 @@ const LEGACY_TAB_TARGET: Record<string, string> = {
   health: '/system',
   inbox: '/inbox',
   library: '/library',
+  activity: '/activity',
   system: '/system',
 };
 
@@ -103,6 +105,7 @@ function tabFromPath(pathname: string): TabId {
   const first = pathname.split('/')[1];
   // The rule editor is only reached from the Library's Edit button.
   if (first === 'library' || first === 'labeller') return 'library';
+  if (first === 'activity') return 'activity';
   if (first === 'system') return 'system';
   return 'inbox';
 }
@@ -168,12 +171,6 @@ function AdminApp() {
   const { data: health, isLoading: isHealthLoading } = useQuery({
     queryKey: ['health'],
     queryFn: () => apiFetch<HealthData>('/api/health'),
-    refetchInterval: 10000,
-  });
-
-  const { data: activity = [], isLoading: isActivityLoading } = useQuery({
-    queryKey: ['activity'],
-    queryFn: () => apiFetch<ActivityEntry[]>('/api/activity?limit=50'),
     refetchInterval: 10000,
   });
 
@@ -460,6 +457,7 @@ function AdminApp() {
   const navItems: { id: TabId; label: string; icon: typeof Inbox; badge?: number }[] = [
     { id: 'inbox', label: 'Inbox', icon: Inbox, badge: inboxCount },
     { id: 'library', label: 'Library', icon: FolderOpen },
+    { id: 'activity', label: 'Activity', icon: History },
     { id: 'system', label: 'System', icon: Activity },
   ];
 
@@ -611,6 +609,7 @@ function AdminApp() {
               />
             }
           />
+          <Route path="/activity" element={<ActivityView />} />
           <Route
             path="/system"
             element={
@@ -620,8 +619,6 @@ function AdminApp() {
                 triggerIngest={triggerIngest}
                 deleteTorrent={deleteTorrent}
                 purgeGoneTorrents={purgeGoneTorrents}
-                activity={activity}
-                isActivityLoading={isActivityLoading}
                 nonRussianAudit={nonRussianAudit}
                 isNonRussianAuditFetching={isNonRussianAuditFetching}
                 nonRussianAuditError={nonRussianAuditError}

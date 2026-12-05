@@ -380,14 +380,21 @@ describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
     // Same event also lands in the always-on in-app activity log,
     // independent of Discord being configured at all.
     const activity = await pool.query(
-      `select source, message from activity_log where source = 'torbox'`,
+      `select source, kind, message, data from activity_log where kind = 'auto_mapped'`,
     );
-    expect(activity.rows).toEqual([
-      {
-        source: 'torbox',
-        message: 'Clean Show — S01E01–E02 (2 episodes) processed and added to the library.',
-      },
-    ]);
+    expect(activity.rows).toHaveLength(1);
+    expect(activity.rows[0]).toMatchObject({
+      source: 'ai',
+      kind: 'auto_mapped',
+      message: 'Clean Show — S01E01–E02 (2 episodes) detected by AI and added to the library.',
+      data: { titleName: 'Clean Show', season: 1, episodes: [1, 2], via: 'llm' },
+    });
+    // New torrents from the TorBox fetch get one summary line per run.
+    const fetched = await pool.query(
+      `select message, data from activity_log where kind = 'torrents_fetched'`,
+    );
+    expect(fetched.rows).toHaveLength(1);
+    expect(fetched.rows[0].data.count).toBeGreaterThanOrEqual(1);
   });
 
   it('does not materialise mappings for an auto-proposed rule when the LLM reports itself not confident, even though the title matches an existing show', async () => {

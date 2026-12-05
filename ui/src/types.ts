@@ -293,8 +293,12 @@ export interface NonRussianAuditResult {
 
 export interface ActivityEntry {
   id: number;
-  source: 'torbox' | 'rutracker';
+  source: 'torbox' | 'rutracker' | 'ai' | 'human' | 'system';
+  // What happened, machine-readable. Old rows are 'note'.
+  kind: string;
   message: string;
+  // Show, season, episodes, ids behind the message. Null on old rows.
+  data: Record<string, unknown> | null;
   at: string;
 }
 

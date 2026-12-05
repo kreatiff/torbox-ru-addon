@@ -1,4 +1,5 @@
 import { logger } from '../logger.js';
+import { logActivity } from '../db/repositories/activityLogRepo.js';
 import { getFeedEntryByTopicId, markDownloaded } from '../db/repositories/feedEntriesRepo.js';
 import { upsertRule } from '../db/repositories/rulesRepo.js';
 import { upsertTorrent } from '../db/repositories/torrentsRepo.js';
@@ -155,5 +156,11 @@ export async function downloadFeedEntry(topicId: number): Promise<DownloadFeedEn
   );
 
   await markDownloaded(topicId);
+  // Logged here rather than in the route so the POST button and the Discord
+  // GET link are both covered.
+  await logActivity('human', `Sent "${entry.rawTitle}" to TorBox from the feed.`, {
+    kind: 'feed_downloaded',
+    data: { topicId, titleId: entry.titleId, rawTitle: entry.rawTitle, hash: torboxHash },
+  });
   return { ok: true, alreadyDownloaded: false, rawTitle: entry.rawTitle };
 }

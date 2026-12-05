@@ -232,3 +232,15 @@ Not done: the per-rule "Remap files" dialog and the editor's per-file overrides 
 | **An item opened by direct link stays visible** even if the language filter would hide it. | Otherwise the page would jump to a different item. |
 | **Torrents that look already-followed sort first** and carry an "In your Library" chip. A torrent counts when its proposal's `titleId` is a Library title, or its proposed name equals a Library name, original name or alias (case, ё/е and punctuation ignored). Feed entries that are matched are in the Library by definition. | A new season or re-upload of a followed show is the likeliest thing to want accepted, and the quickest. Matching is at show level, not season level, so the chip does not claim the season is missing or present. |
 | "Accept and next" advances through the language-filtered list. | It should never land on an item the user has chosen not to see. |
+
+## Activity log: structured, three-way actors, Activity page
+
+| Decision | Why |
+| --- | --- |
+| **`activity_log` gained `kind` (text, default `note`) and `data` (jsonb)**; `message` stays the rendered sentence. | The UI needs to filter and deep-link without parsing prose. Old rows become `note` with null `data`, so nothing is backfilled. Still no foreign keys: a log entry must outlive the torrent or title it names. |
+| **`source` now means who acted**: `ai` (LLM decision), `human` (admin action), `system` (housekeeping, failures), plus the old `torbox` and `rutracker` for things observed from those services. | "What did the AI do while I was away?" is the question the log has to answer. The auto-mapped line moved from `torbox` to `ai` and now says "detected by AI". A queued-proposal promotion after TMDB catches up is `system`, since no model ran that time. |
+| **Logged kinds**: `torrents_fetched`, `auto_mapped`, `queued_for_review`, `feed_matched`, `rule_saved`, `feed_downloaded`, `torrents_purged`, `ingest_failed`. | Meaningful state changes only. Per-file and per-poll noise stays in the server log. |
+| **New torrents are one summary line per run**, names capped at five in the message and twenty in `data`. | A first sync of a large TorBox library would otherwise bury every other entry. |
+| **Ingest failures are logged in `runIngestDeduped`'s catch and rethrown.** | The scheduler only wrote them to the server log. The failure now shows in the app, and callers still see the error. |
+| **Retention is 90 days**, pruned at the end of every ingest run (`pruneActivity`). | An always-on log that records every run grows forever. It is a history to glance at, not an audit store. |
+| **The Activity page replaces System's "Recent Activity" panel** and filters by outcome (Added to Library, Needs review, New downloads, Your actions, Problems) via `GET /api/activity?kinds=a,b`, grouped by day. | A 320px scrolling box on the System page was not somewhere to check what happened overnight. |

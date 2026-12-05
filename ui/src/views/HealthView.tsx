@@ -1,20 +1,6 @@
 import type { UseMutationResult } from '@tanstack/react-query';
-import {
-  AlertTriangle,
-  CheckCircle,
-  Clock,
-  Database,
-  FileText,
-  Rss,
-  Trash2,
-  Box,
-} from 'lucide-react';
-import type {
-  IngestRunResult,
-  HealthData,
-  NonRussianAuditResult,
-  ActivityEntry,
-} from '../types.js';
+import { AlertTriangle, CheckCircle, Clock, Database, FileText, Trash2 } from 'lucide-react';
+import type { IngestRunResult, HealthData, NonRussianAuditResult } from '../types.js';
 import { LoadingState } from '../components/states.js';
 
 // --- HEALTH VIEW ---
@@ -24,8 +10,6 @@ interface HealthViewProps {
   triggerIngest: UseMutationResult<IngestRunResult, Error, void>;
   deleteTorrent: UseMutationResult<{ success: boolean }, Error, string>;
   purgeGoneTorrents: UseMutationResult<{ success: boolean; deletedCount: number }, Error, void>;
-  activity: ActivityEntry[];
-  isActivityLoading: boolean;
   nonRussianAudit: NonRussianAuditResult | undefined;
   isNonRussianAuditFetching: boolean;
   nonRussianAuditError: Error | null;
@@ -38,8 +22,6 @@ export function HealthView({
   triggerIngest,
   deleteTorrent,
   purgeGoneTorrents,
-  activity,
-  isActivityLoading,
   nonRussianAudit,
   isNonRussianAuditFetching,
   nonRussianAuditError,
@@ -256,50 +238,6 @@ export function HealthView({
               </div>
             )}
           </div>
-        </div>
-
-        {/* Recent Activity -- both TorBox auto-mapping and RuTracker
-            matches, merged into one chronological log. A lite, always-on
-            in-app alternative to the Discord notifications (which need
-            DISCORD_WEBHOOK_URL configured) -- see src/db/repositories/
-            activityLogRepo.ts. */}
-        <div className="panel">
-          <div className="panel-header">
-            <h3>Recent Activity</h3>
-          </div>
-          {isActivityLoading ? (
-            <p className="panel-empty">Loading...</p>
-          ) : activity.length === 0 ? (
-            <p className="panel-empty">
-              Nothing logged yet -- this fills in as torrents get auto-mapped and RuTracker entries
-              get matched.
-            </p>
-          ) : (
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '6px',
-                maxHeight: '320px',
-                overflowY: 'auto',
-              }}
-            >
-              {activity.map((entry) => (
-                <div key={entry.id} className="list-item">
-                  <div className="list-item-main">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <span className={`badge ${entry.source === 'torbox' ? 'info' : 'success'}`}>
-                        {entry.source === 'torbox' ? <Box size={11} /> : <Rss size={11} />}
-                        {entry.source === 'torbox' ? 'TorBox' : 'RuTracker'}
-                      </span>
-                      <span style={{ fontSize: '12px' }}>{entry.message}</span>
-                    </div>
-                    <div className="list-item-meta">{new Date(entry.at).toLocaleString()}</div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
 
         {/* Non-Russian Titles audit (docs/decisions.md's "Russian-only
