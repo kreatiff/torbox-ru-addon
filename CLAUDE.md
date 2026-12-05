@@ -89,8 +89,11 @@ src/
   db/          pool, migrate, repositories/ (raw SQL, zod-validated at the read boundary)
   http/routes/ addon/ (Stremio), api/ (admin), webhooks/, admin/ (static UI)
 ui/src/
-  App.tsx      shell: queries, mutations, tab state, toasts, nav
-  views/       one file per tab, plus TitleFormModal
+  App.tsx      shell: queries, mutations, routes, toasts, nav (Inbox / Library / System)
+  inbox.ts     merges queue torrents + RuTracker feed into the Inbox list
+  views/       InboxView (list + inline editor host), LabellerView (the rule editor,
+               also the Library's full-page Edit), LibraryView, HealthView (System),
+               plus the Title and Remap modals
   types.ts     admin API shapes (mirrors src/http/routes/api/index.ts)
 ```
 

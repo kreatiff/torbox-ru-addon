@@ -206,3 +206,20 @@ The admin UI used to hold the active tab in `useState` and mirror it into `?tab=
 - Old `/admin/?tab=library` bookmarks redirect to `/admin/library`; unknown paths redirect to `/admin/queue`. `?tab=labeller` falls back to the Queue because it has no hash.
 - No server change was needed: the admin plugin's not-found handler already serves `index.html` for any unmatched `/admin/*` path, and the service worker's network-first shell handling covers those paths too.
 - The Labeller nav item returns to the last Labeller URL visited in this session (a ref), and still toasts if there is none.
+
+## Admin UI redesign: Inbox, Library, System
+
+A UX review of the old five-tab UI found: "needs a human" work split across Queue, Feed and Health; a Labeller nav item that was not a destination (it toasted an error without a torrent); quick-accept reachable only by the `a` key (its hint is hidden on touch screens); the AI's reasoning hidden until "Preview with AI" was clicked; internal jargon in labels; error toasts that vanished after 4 seconds. The UI is now three destinations. Mockups: concept A of the three that were compared.
+
+| Decision | Why |
+| --- | --- |
+| **Inbox merges Queue and Feed** into one list with the editor beside it (`/admin/inbox/torrent/:hash`, `/admin/inbox/feed/:topicId`). Old `/queue`, `/feed`, `/health`, `/labeller/:hash` (without `?rule=`) and `?tab=` links redirect. | One place to ask "what needs me?". The editor opens inline instead of as a separate page, and Accept moves to the next item. |
+| **Feed entries appear in the Inbox only if unmatched, or matched, not downloaded and `alreadyInLibrary` false.** | `/api/feed` returns up to 200 rows including finished ones; listing them all would bury the real work. Downloaded entries and episodes already mapped need no decision. |
+| **The editor starts from the Queue item's server proposal**, not from a blank form. | The proposal already carries season, numbering, exceptions and the resolved `titleId`. Previously the human had to click "Preview with AI" to get the same values, so "accept" was never one click. "Ask AI again" remains for a fresh suggestion. |
+| **Inbox row Accept (phone only) saves the proposal verbatim, with no `window.confirm`.** Offered only when `confidence >= 0.8` and a `titleId` exists. | Same rule the old `a` shortcut used, minus the confirm dialog, which on a phone is slower than the action. Hidden on desktop where the editor is one click away. The `a` shortcut is gone; `j`/`k`/`s` move through the list. |
+| **Numbering labels are plain language** (In file order / From file names / Keeps counting / I set each file) with a one-line description of what the selected mode does. API enum values are unchanged. | The enum names described the implementation, not the effect. |
+| **Error toasts stay until dismissed**; success toasts still fade after 4 s. | The 207 "rule saved but mappings failed" warning is the one that must not be missed. |
+| **Health became System** and gains a one-line "everything in sync / N problems" banner; the ingest button moved to the sidebar's sync card. | "Is anything wrong?" should not need reading four stat cards. |
+| **`--text-dim` raised from `#5c6370` to `#8a929c`.** | The old value was about 3.3:1 on the page background, under the 4.5:1 minimum, and is used for 11-12px text. |
+
+Not done: the per-rule "Remap files" dialog and the editor's per-file overrides still overlap (both write rule exceptions). Merging them needs a decision about whether Library should link into the editor's preview list instead.

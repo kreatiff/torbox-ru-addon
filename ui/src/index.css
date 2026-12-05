@@ -9,7 +9,9 @@
 
   --text-main: #e8eaed;
   --text-muted: #8b949e;
-  --text-dim: #5c6370;
+  /* Was #5c6370 (about 3.3:1 on the page background, below the 4.5:1 minimum for
+     the 11-12px text it is used on). */
+  --text-dim: #8a929c;
 
   --accent-success: #82c91e;
   --accent-success-hover: #94d82d;
@@ -1575,5 +1577,691 @@ textarea:focus {
 
   .labeller-controls-grid {
     grid-template-columns: 1fr !important;
+  }
+}
+
+/* ==========================================================================
+   Inbox + rule editor
+   One list of everything awaiting a decision, with the editor beside it on a
+   wide screen and replacing it (full screen) on a phone.
+   ========================================================================== */
+
+.main-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-main);
+}
+
+.sync-card-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sync-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background-color: var(--text-dim);
+}
+
+.sync-dot.ok {
+  background-color: var(--accent-success);
+}
+
+.sidebar-email {
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.inbox {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.inbox-list {
+  width: 400px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background-color: var(--bg-surface);
+}
+
+.inbox-list-head {
+  padding: 16px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.inbox-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.inbox-title-row h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.inbox-count {
+  flex: 1;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.inbox-title-row .icon-btn {
+  align-self: center;
+}
+
+.inbox-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.inbox-search svg {
+  position: absolute;
+  left: 10px;
+  color: var(--text-dim);
+  pointer-events: none;
+}
+
+.inbox-search input {
+  padding-left: 30px;
+}
+
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 100px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.filter-chip span {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.filter-chip:hover {
+  color: var(--text-main);
+  background-color: var(--bg-surface-hover);
+}
+
+.filter-chip.active {
+  background-color: var(--text-main);
+  border-color: var(--text-main);
+  color: var(--bg-main);
+}
+
+.filter-chip.active span {
+  color: var(--bg-main);
+}
+
+.inbox-scroll {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.inbox-row {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.inbox-row.selected {
+  background-color: var(--accent-info-bg);
+  box-shadow: inset 0 0 0 1px var(--accent-info-border);
+}
+
+.inbox-row-main {
+  display: flex;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 16px;
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.inbox-row-main:hover {
+  background-color: var(--bg-surface-hover);
+}
+
+.inbox-row-main:focus-visible {
+  outline: 2px solid var(--accent-info);
+  outline-offset: -2px;
+}
+
+.inbox-row-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background-color: var(--accent-info-bg);
+  color: var(--accent-info);
+}
+
+.inbox-row-icon.warn {
+  background-color: var(--accent-attention-bg);
+  color: var(--accent-attention);
+}
+
+.inbox-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.inbox-row-title {
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-row-raw {
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inbox-row-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+/* Quick actions on a row are for touch; a keyboard/mouse user has the editor
+   one click away and a misclicked Accept is not worth the risk on desktop. */
+.inbox-row-actions {
+  display: none;
+}
+
+.inbox-detail {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.inbox-detail-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--border);
+  background-color: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.inbox-detail-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.inbox-detail-pos {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.inbox-back {
+  display: none;
+}
+
+.editor {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.editor-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  background-color: var(--bg-main);
+}
+
+.editor-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.editor-label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.editor-raw {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.editor-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.inline-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  align-self: flex-start;
+}
+
+.editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--border);
+  background-color: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.editor-actions-left {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.btn-large {
+  min-height: 44px;
+  padding: 0 20px;
+}
+
+.btn-primary kbd {
+  color: inherit;
+  background: transparent;
+  border-color: rgba(0, 0, 0, 0.35);
+}
+
+.show-card {
+  display: flex;
+  gap: 16px;
+  padding: 16px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.show-card-poster {
+  width: 64px;
+  height: 96px;
+  flex-shrink: 0;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+}
+
+.show-card-poster-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--bg-surface-elevated);
+  color: var(--text-dim);
+  font-size: 28px;
+  font-weight: 700;
+}
+
+.show-card-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.show-card-body h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.show-card-body p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.show-card-body .show-card-why {
+  line-height: 1.5;
+}
+
+.show-card-ai {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-info);
+}
+
+.show-card-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.editor-numbers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.number-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.number-field input,
+.number-field select {
+  width: 150px;
+}
+
+.segmented {
+  display: flex;
+  flex-wrap: wrap;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  align-self: flex-start;
+  max-width: 100%;
+}
+
+.segmented-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+  background-color: var(--bg-surface);
+  border-right: 1px solid var(--border);
+}
+
+.segmented-option:last-child {
+  border-right: none;
+}
+
+.segmented-option input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
+}
+
+.segmented-option:hover {
+  color: var(--text-main);
+}
+
+.segmented-option:has(input:checked) {
+  background-color: var(--accent-info);
+  color: #06101c;
+}
+
+.segmented-option:has(input:focus-visible) {
+  outline: 2px solid var(--text-main);
+  outline-offset: -3px;
+}
+
+.preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.preview-list {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background-color: var(--bg-surface);
+  overflow: hidden;
+}
+
+.preview-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 90px auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.preview-file {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.preview-override {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.preview-override select {
+  width: 140px;
+  padding: 4px 8px;
+}
+
+.preview-more {
+  width: 100%;
+  min-height: 40px;
+  background: none;
+  border: none;
+  color: var(--accent-info);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+@media (max-width: 768px) {
+  /* A queued item opens as a full-screen editor: list or detail, never both. */
+  .inbox-list {
+    width: 100%;
+    border-right: none;
+  }
+
+  .inbox.has-selection .inbox-list,
+  .inbox:not(.has-selection) .inbox-detail {
+    display: none;
+  }
+
+  .inbox-back {
+    display: inline-flex;
+  }
+
+  .inbox-detail-top {
+    padding: 4px 8px;
+  }
+
+  .inbox-detail-pos .icon-btn {
+    display: none;
+  }
+
+  /* Open item: the editor owns the whole screen, so the brand bar and tab
+     bar get out of the way and the pinned action bar sits at the bottom. */
+  .app-container.focus-mode .mobile-topbar,
+  .app-container.focus-mode .bottom-nav {
+    display: none;
+  }
+
+  .inbox-row {
+    padding: 0 12px 12px;
+    margin: 0;
+  }
+
+  .inbox-row-main {
+    padding: 14px 4px 10px;
+  }
+
+  .inbox-row-actions {
+    display: flex;
+    gap: 8px;
+  }
+
+  .inbox-row-actions .btn {
+    flex: 1;
+  }
+
+  .editor-scroll {
+    padding: 16px;
+  }
+
+  .editor-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+    padding: 12px 16px;
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+  }
+
+  .editor-actions-left {
+    justify-content: stretch;
+  }
+
+  .editor-actions-left .btn {
+    flex: 1;
+  }
+
+  .editor-actions .btn-primary {
+    min-height: 52px;
+    font-size: 15px;
+  }
+
+  .show-card {
+    flex-wrap: wrap;
+  }
+
+  .show-card-side {
+    flex-direction: row;
+    align-items: center;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .number-field input,
+  .number-field select {
+    width: 100%;
+  }
+
+  .number-field {
+    flex: 1 1 140px;
+  }
+
+  .segmented {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    align-self: stretch;
+  }
+
+  .segmented-option {
+    justify-content: center;
+    min-height: 48px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .preview-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 8px;
+  }
+
+  .preview-override {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+
+  .preview-override select {
+    flex: 1;
+  }
+
+  .preview-more {
+    min-height: 48px;
   }
 }

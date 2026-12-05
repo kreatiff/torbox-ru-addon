@@ -1,5 +1,14 @@
 import type { UseMutationResult } from '@tanstack/react-query';
-import { AlertTriangle, Clock, Database, FileText, Rss, Trash2, Box } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle,
+  Clock,
+  Database,
+  FileText,
+  Rss,
+  Trash2,
+  Box,
+} from 'lucide-react';
 import type {
   IngestRunResult,
   HealthData,
@@ -42,19 +51,45 @@ export function HealthView({
   return (
     <>
       <div className="view-header">
-        <h2>System Health Dashboard</h2>
+        <h2>System</h2>
         <div className="view-header-actions">
           <button
             className="btn btn-primary"
             onClick={() => triggerIngest.mutate()}
             disabled={triggerIngest.isPending}
           >
-            {triggerIngest.isPending ? 'Ingesting...' : 'Trigger Ingest Run Now'}
+            {triggerIngest.isPending ? 'Running...' : 'Run ingest now'}
           </button>
         </div>
       </div>
 
       <div className="view-body" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+        {/* One-line answer to "is anything wrong?" before the numbers. */}
+        {health.goneCount === 0 &&
+        health.danglingMappings === 0 &&
+        health.filesNoMountPath === 0 ? (
+          <div className="banner success" style={{ marginBottom: 0 }}>
+            <CheckCircle size={16} />
+            <span>Everything is in sync. Nothing needs cleaning up.</span>
+          </div>
+        ) : (
+          <div className="banner attention" style={{ marginBottom: 0 }}>
+            <AlertTriangle size={16} />
+            <span>
+              {[
+                health.goneCount > 0 &&
+                  `${health.goneCount} torrent${health.goneCount === 1 ? '' : 's'} gone from TorBox`,
+                health.danglingMappings > 0 &&
+                  `${health.danglingMappings} mapping${health.danglingMappings === 1 ? '' : 's'} pointing at missing files`,
+                health.filesNoMountPath > 0 &&
+                  `${health.filesNoMountPath} file${health.filesNoMountPath === 1 ? '' : 's'} with no stream path`,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          </div>
+        )}
+
         {/* Row of stats cards */}
         <div
           className="stat-grid"
@@ -65,7 +100,7 @@ export function HealthView({
               <Clock size={20} />
             </div>
             <div>
-              <span className="stat-card-label">Last Ingest Run</span>
+              <span className="stat-card-label">Last ingest</span>
               <strong className="stat-card-value">
                 {health.lastIngestRun
                   ? new Date(health.lastIngestRun).toLocaleTimeString([], {
@@ -82,7 +117,7 @@ export function HealthView({
               <AlertTriangle size={20} />
             </div>
             <div>
-              <span className="stat-card-label">Gone Torrents</span>
+              <span className="stat-card-label">Gone from TorBox</span>
               <strong className="stat-card-value">{health.goneCount}</strong>
             </div>
           </div>
@@ -92,7 +127,7 @@ export function HealthView({
               <Database size={20} />
             </div>
             <div>
-              <span className="stat-card-label">Dangling Mappings</span>
+              <span className="stat-card-label">Mappings to missing files</span>
               <strong className="stat-card-value">{health.danglingMappings}</strong>
             </div>
           </div>
@@ -102,7 +137,7 @@ export function HealthView({
               <FileText size={20} />
             </div>
             <div>
-              <span className="stat-card-label">Files w/o Mount Path</span>
+              <span className="stat-card-label">Files with no stream path</span>
               <strong className="stat-card-value">{health.filesNoMountPath}</strong>
             </div>
           </div>
@@ -116,7 +151,7 @@ export function HealthView({
           {/* Gone List */}
           <div className="panel">
             <div className="panel-header">
-              <h3>Gone Torrents Audit (Recent 10)</h3>
+              <h3>Torrents gone from TorBox (latest 10)</h3>
               <button
                 className="btn btn-danger"
                 style={{ padding: '4px 10px', fontSize: '11px' }}
@@ -133,7 +168,7 @@ export function HealthView({
               >
                 {purgeGoneTorrents.isPending
                   ? 'Deleting...'
-                  : `Delete All Gone (${health.goneCount})`}
+                  : `Delete all ${health.goneCount} gone`}
               </button>
             </div>
             {health.goneTorrents.length === 0 ? (
@@ -169,7 +204,7 @@ export function HealthView({
           {/* Recent Plays */}
           <div className="panel">
             <div className="panel-header">
-              <h3>Playback Audit History (Recent 50)</h3>
+              <h3>Recently played (latest 50)</h3>
             </div>
             {health.recentPlays.length === 0 ? (
               <p className="panel-empty">No play history logged yet.</p>

@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import { useEffect, useEffectEvent, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import type { UseMutationResult } from '@tanstack/react-query';
-import { CheckCircle, AlertTriangle, Search, RefreshCw } from 'lucide-react';
+import { CheckCircle, AlertTriangle, Search, RefreshCw, Sparkles } from 'lucide-react';
 import { apiFetch } from '../api.js';
 import { expandRule } from '../../../src/resolve/expandRule.ts';
 import type { RuleFile, Mapping, Rule, RuleException } from '../../../src/resolve/types.ts';
@@ -9,69 +9,185 @@ import type {
   TmdbSearchResult,
   SelectedShowInfo,
   TorrentDetails,
+  ExistingRule,
+  QueueItem,
   SaveRuleBody,
   SaveRuleResponse,
   PreviewResponse,
 } from '../types.js';
-import { highlightHomoglyphs, parseXizY, formatBytes } from '../lib/format.js';
+import { highlightHomoglyphs, parseXizY } from '../lib/format.js';
+import { confidenceChip } from '../inbox.js';
 import { LoadingState } from '../components/states.js';
 
+type NumberingMode = 'sequential' | 'parsed' | 'continuous' | 'manual';
+type SortMode = 'natural' | 'path';
+
+// Plain-language names for the four numbering modes. The values are the API's
+// enum and must not change; only the words a human reads do. The hint says
+// what the mode does to the files so nobody has to guess from the enum name.
+const NUMBERING_OPTIONS: { value: NumberingMode; label: string; hint: string }[] = [
+  {
+    value: 'sequential',
+    label: 'In file order',
+    hint: 'Files are sorted, then numbered from the start episode: 1, 2, 3 and so on.',
+  },
+  {
+    value: 'parsed',
+    label: 'From file names',
+    hint: 'Each episode number is read from its file name, such as S01E05 or "5 серия".',
+  },
+  {
+    value: 'continuous',
+    label: 'Keeps counting',
+    hint: 'Files carry on from earlier seasons (episode 13, 14, ...). "Start at" is the first file’s overall number; the offset is subtracted to get this season’s numbers.',
+  },
+  {
+    value: 'manual',
+    label: 'I set each file',
+    hint: 'Only files you give an episode in the list below are mapped. Everything else is skipped.',
+  },
+];
+
+interface InitialForm {
+  season: number;
+  numbering: NumberingMode;
+  sort: SortMode;
+  startEpisode: number;
+  absoluteOffset: number | null;
+  exceptions: Record<string, RuleException>;
+  selectedShow: SelectedShowInfo | null;
+  searchQuery: string;
+}
+
+// Where the form starts, in priority order: the rule being edited, then the
+// server's proposal for this queue item (so "accept" is one click, not a trip
+// through the AI preview), then a guess from the torrent name.
+function deriveInitialForm(
+  details: TorrentDetails,
+  editingRule: ExistingRule | undefined,
+  proposal: QueueItem['proposal'] | null | undefined,
+): InitialForm {
+  if (editingRule) {
+    return {
+      season: editingRule.season,
+      numbering: editingRule.numbering,
+      sort: editingRule.sort,
+      startEpisode: editingRule.startEpisode,
+      absoluteOffset: editingRule.absoluteOffset,
+      exceptions: editingRule.exceptions,
+      selectedShow: {
+        titleId: editingRule.title.id,
+        tmdbId: editingRule.title.tmdbId,
+        nameRu: editingRule.title.nameRu,
+        nameEn: editingRule.title.nameEn,
+        year: editingRule.title.year,
+        posterUrl: editingRule.title.posterUrl,
+      },
+      searchQuery: editingRule.title.nameRu,
+    };
+  }
+  if (proposal) {
+    return {
+      season: proposal.proposedSeason,
+      numbering: proposal.numbering,
+      sort: proposal.sort,
+      startEpisode: proposal.startEpisode,
+      absoluteOffset: proposal.absoluteOffset,
+      exceptions: proposal.exceptions,
+      selectedShow:
+        proposal.titleId && proposal.title
+          ? {
+              titleId: proposal.titleId,
+              tmdbId: proposal.title.tmdbId,
+              nameRu: proposal.title.nameRu,
+              nameEn: proposal.title.nameEn,
+              year: proposal.title.year,
+              posterUrl: proposal.title.posterUrl,
+            }
+          : null,
+      searchQuery: proposal.title?.nameRu ?? proposal.proposedTitle,
+    };
+  }
+  const name = details.rawNameAtIngest.replace(/\[.*?\]/g, '').trim();
+  const seasonMatch = name.match(/(\d+)\s*(сезон|season)/i);
+  return {
+    season: seasonMatch?.[1] ? parseInt(seasonMatch[1], 10) : 1,
+    numbering: 'sequential',
+    sort: 'natural',
+    startEpisode: 1,
+    absoluteOffset: null,
+    exceptions: {},
+    selectedShow: null,
+    searchQuery: seasonMatch ? name.replace(seasonMatch[0], '').trim() : name,
+  };
+}
+
 // --- LABELLER VIEW ---
+// The rule editor. It is used in two places: inline in the Inbox (a fresh rule
+// for a queued torrent, "Accept and next") and as a full page reached from the
+// Library's Edit button (changing an existing rule). Same form either way.
 interface LabellerViewProps {
   hash: string | null;
   details: TorrentDetails | undefined;
   isLoading: boolean;
   saveRule: UseMutationResult<SaveRuleResponse, Error, SaveRuleBody>;
   // The rule being edited (from the Library view), if any -- null for a
-  // fresh rule started from the Queue.
+  // fresh rule started from the Inbox.
   initialRuleId: string | null;
+  // The server's proposal for this torrent, when it came from the Inbox.
+  proposal?: QueueItem['proposal'] | null;
+  skipLabel?: string;
+  acceptLabel?: string;
   onCancel: () => void;
 }
-export function LabellerView({
+export function LabellerView(props: LabellerViewProps) {
+  const { details, isLoading, hash } = props;
+  if (isLoading || !details || !hash) return <LoadingState label="Loading files..." />;
+  // Split in two so the form's initial state can be derived once from
+  // `details` at mount (see deriveInitialForm) instead of being patched in
+  // during render after an early return.
+  return <LabellerForm {...props} hash={hash} details={details} />;
+}
+
+function LabellerForm({
   hash,
   details,
-  isLoading,
   saveRule,
   initialRuleId,
+  proposal,
+  skipLabel = 'Cancel',
+  acceptLabel,
   onCancel,
-}: LabellerViewProps) {
-  const [searchQuery, setSearchQuery] = useState('');
+}: LabellerViewProps & { hash: string; details: TorrentDetails }) {
+  const editingRule = initialRuleId ? details.rules.find((r) => r.id === initialRuleId) : undefined;
+  const [init] = useState(() => deriveInitialForm(details, editingRule, proposal));
+
+  const [searchQuery, setSearchQuery] = useState(init.searchQuery);
   const [searchResults, setSearchResults] = useState<TmdbSearchResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
-  const [selectedShow, setSelectedShow] = useState<SelectedShowInfo | null>(null);
-  // Guards the details -> season/searchQuery initial-fill below so it only
-  // runs once per mount (LabellerView is remounted via `key={hash}` in the
-  // parent whenever the selected torrent changes, so this doesn't need to
-  // reset on its own).
-  const [initialized, setInitialized] = useState(false);
+  const [selectedShow, setSelectedShow] = useState<SelectedShowInfo | null>(init.selectedShow);
+  // The search box is the whole show picker when nothing is chosen, and is
+  // hidden behind "Change show" once a show is.
+  const [pickerOpen, setPickerOpen] = useState(init.selectedShow === null);
+  const [season, setSeason] = useState(init.season);
+  const [numberingMode, setNumberingMode] = useState<NumberingMode>(init.numbering);
+  const [sortMode, setSortMode] = useState<SortMode>(init.sort);
+  const [startEpisode, setStartEpisode] = useState(init.startEpisode);
+  const [absoluteOffset, setAbsoluteOffset] = useState<number | null>(init.absoluteOffset);
+  const [exceptions, setExceptions] = useState<Record<string, RuleException>>(init.exceptions);
+  const [showAllFiles, setShowAllFiles] = useState(false);
+  // Inline replacements for the old alert() calls: an alert blocks the page
+  // and, on a phone, is easy to dismiss without reading.
+  const [formError, setFormError] = useState<string | null>(null);
 
-  // Form State
-  const [season, setSeason] = useState(1);
-  const [numberingMode, setNumberingMode] = useState<
-    'sequential' | 'parsed' | 'continuous' | 'manual'
-  >('sequential');
-  const [sortMode, setSortMode] = useState<'natural' | 'path'>('natural');
-  const [startEpisode, setStartEpisode] = useState(1);
-  const [absoluteOffset, setAbsoluteOffset] = useState<number | null>(null);
-
-  // exceptions map: record of fileId (string) to Exception value
-  const [exceptions, setExceptions] = useState<Record<string, RuleException>>({});
-
-  // Last "Preview with AI" result, shown as a reasoning/confidence banner
-  // above the (already-existing) live preview table below -- cleared
-  // whenever a fresh preview is requested so a stale reasoning string never
-  // lingers next to hand-edited state.
+  // Last "Ask the AI" result, shown as a reasoning banner. Nothing is saved
+  // until Accept; every field it fills in stays editable.
   const [lastPreview, setLastPreview] = useState<PreviewResponse | null>(null);
-
-  // Runs the LLM extraction for this one torrent on demand and populates
-  // the same form state a human would fill in by hand -- nothing is
-  // persisted until Save is clicked (POST /api/torrents/:hash/preview does
-  // not write a rule or mappings). The live preview table below re-renders
-  // automatically from this state change, same as any manual edit.
   const previewWithAi = useMutation({
     mutationFn: () =>
       apiFetch<PreviewResponse>(`/api/torrents/${hash}/preview`, { method: 'POST' }),
     onSuccess: (data) => {
+      setFormError(null);
       setLastPreview(data);
       setSeason(data.proposal.season);
       setNumberingMode(data.proposal.numbering);
@@ -91,76 +207,36 @@ export function LabellerView({
             }
           : null,
       );
+      setPickerOpen(!data.title);
     },
     onError: (err) => {
       setLastPreview(null);
-      alert(`AI preview failed: ${err.message}`);
+      setFormError(`The AI could not suggest a mapping: ${err.message}`);
     },
   });
 
-  // Handle Search Trigger
   const triggerSearch = async (query: string) => {
-    if (!query) return;
+    if (!query.trim()) return;
     setIsSearching(true);
+    setFormError(null);
     try {
-      const results = await apiFetch<TmdbSearchResult[]>(
-        `/api/titles/search?query=${encodeURIComponent(query)}`,
+      setSearchResults(
+        await apiFetch<TmdbSearchResult[]>(`/api/titles/search?query=${encodeURIComponent(query)}`),
       );
-      setSearchResults(results);
     } catch (err) {
-      console.error(err);
+      setFormError(`Show search failed: ${err instanceof Error ? err.message : 'unknown error'}`);
     } finally {
       setIsSearching(false);
     }
   };
 
-  if (isLoading || !details) return <LoadingState label="Loading files details..." />;
-
-  const editingRule = initialRuleId ? details.rules.find((r) => r.id === initialRuleId) : undefined;
-
-  // Fill the form once, the first time `details` becomes available
-  // (adjusting state during render instead of in an effect -- see
-  // https://react.dev/learn/you-might-not-need-an-effect): from the
-  // existing rule if we're editing one, otherwise auto-fill a proposed
-  // season/search query from the torrent name for a fresh rule.
-  if (!initialized) {
-    if (editingRule) {
-      setSeason(editingRule.season);
-      setNumberingMode(editingRule.numbering);
-      setSortMode(editingRule.sort);
-      setStartEpisode(editingRule.startEpisode);
-      setAbsoluteOffset(editingRule.absoluteOffset);
-      setExceptions(editingRule.exceptions);
-      setSelectedShow({
-        titleId: editingRule.title.id,
-        tmdbId: editingRule.title.tmdbId,
-        nameRu: editingRule.title.nameRu,
-        nameEn: editingRule.title.nameEn,
-        year: editingRule.title.year,
-        posterUrl: editingRule.title.posterUrl,
-      });
-    } else {
-      const name = details.rawNameAtIngest.replace(/\[.*?\]/g, '').trim();
-      const seasonMatch = name.match(/(\d+)\s*(сезон|season)/i);
-      let initialSeason = season;
-      let initialQuery = name;
-      if (seasonMatch && seasonMatch[1]) {
-        initialSeason = parseInt(seasonMatch[1], 10);
-        initialQuery = name.replace(seasonMatch[0], '').trim();
-      }
-      setSeason(initialSeason);
-      setSearchQuery(initialQuery);
-    }
-    setInitialized(true);
-  }
-
   const videoFiles = details.files.filter((f) => f.isVideo);
-  const totalVideoFilesCount = videoFiles.length;
 
-  // Local rule representation for Client-Side expandRule preview
+  // Client-side expandRule gives the live preview. It is the same pure
+  // function the server runs, so what is shown is what will be saved.
   const rule: Rule = {
     id: 'preview-rule',
-    torrentHash: hash || '',
+    torrentHash: hash,
     titleId: selectedShow?.tmdbId ? String(selectedShow.tmdbId) : 'placeholder-title',
     season,
     numbering: numberingMode,
@@ -174,15 +250,11 @@ export function LabellerView({
     queueReason: null,
     torrentName: details.rawNameAtIngest,
   };
-
-  // Convert files to RuleFile schema shape
   const ruleFiles: RuleFile[] = videoFiles.map((f) => ({
     id: f.id,
     path: f.rawPath,
     isVideo: f.isVideo,
   }));
-
-  // Client-side execution of expandRule
   let previewMappings: Mapping[] = [];
   let previewError: string | null = null;
   try {
@@ -191,20 +263,19 @@ export function LabellerView({
     previewError = err instanceof Error ? err.message : 'Error executing rule preview.';
   }
 
-  // Validate X из Y
   const xizY = parseXizY(details.rawNameAtIngest);
   const ignoredCount = Object.values(exceptions).filter((v) => v === 'ignore').length;
-  const activeFilesCount = totalVideoFilesCount - ignoredCount;
-
+  const activeFilesCount = videoFiles.length - ignoredCount;
   const fileCountWarning = xizY && activeFilesCount !== xizY.x;
 
   const handleSubmit = () => {
-    if (!hash) return;
+    if (saveRule.isPending) return;
     if (!selectedShow) {
-      alert('Please search and select a TMDB Show mapping.');
+      setFormError('Pick a show before saving.');
+      setPickerOpen(true);
       return;
     }
-
+    setFormError(null);
     saveRule.mutate({
       ruleId: initialRuleId ?? undefined,
       torrentHash: hash,
@@ -214,10 +285,9 @@ export function LabellerView({
       startEpisode,
       absoluteOffset,
       exceptions,
-      // A titleId carried over from editing (show unchanged) skips
-      // re-resolving external ids from TMDB server-side; picking a
-      // different show via search always goes through `title` instead,
-      // same as a fresh rule.
+      // A titleId carried over from the proposal or an edit (show unchanged)
+      // skips re-resolving external ids from TMDB server-side; a fresh pick
+      // from search always goes through `title` instead.
       ...(selectedShow.titleId
         ? { titleId: selectedShow.titleId }
         : {
@@ -231,6 +301,21 @@ export function LabellerView({
           }),
     });
   };
+
+  // Ctrl/Cmd+Enter saves from anywhere in the form, including inside a number
+  // input where plain Enter would do nothing useful. useEffectEvent keeps the
+  // listener registered once while always calling the latest handleSubmit.
+  const onShortcutSubmit = useEffectEvent(handleSubmit);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        onShortcutSubmit();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   const setException = (fileId: number, value: 'none' | 'ignore' | 'custom', customEp?: number) => {
     setExceptions((prev) => {
@@ -246,47 +331,159 @@ export function LabellerView({
     });
   };
 
-  return (
-    <>
-      <div className="view-header">
-        <h2>
-          Manual Mapping Labeller
-          {editingRule && (
-            <span className="badge info" style={{ marginLeft: '8px' }}>
-              Editing S{editingRule.season}
-            </span>
-          )}
-        </h2>
-        <div className="view-header-actions" style={{ gap: '8px' }}>
-          <button className="btn btn-secondary" onClick={onCancel}>
-            Cancel
-          </button>
-          <button
-            className="btn btn-secondary"
-            onClick={() => previewWithAi.mutate()}
-            disabled={previewWithAi.isPending || !hash}
-            title="Runs the LLM extraction for this torrent and fills in the fields below for review -- nothing is saved until you click Save."
-          >
-            {previewWithAi.isPending
-              ? 'Asking the LLM… (can take up to a minute)'
-              : 'Preview with AI'}
-          </button>
-          <button className="btn btn-primary" onClick={handleSubmit} disabled={saveRule.isPending}>
-            {saveRule.isPending
-              ? 'Saving...'
-              : editingRule
-                ? 'Update Rule & Mappings'
-                : 'Save Rule & Mappings'}
-          </button>
-        </div>
-      </div>
+  const selectedNumbering = NUMBERING_OPTIONS.find((o) => o.value === numberingMode);
+  const matchedCount = previewMappings.length;
+  const lastEpisode = previewMappings.reduce((max, m) => Math.max(max, m.episode), 0);
+  const firstEpisode = previewMappings.reduce((min, m) => Math.min(min, m.episode), Infinity);
+  const PREVIEW_COLLAPSED = 6;
+  const shownFiles = showAllFiles ? videoFiles : videoFiles.slice(0, PREVIEW_COLLAPSED);
+  const chip =
+    proposal && selectedShow?.titleId === proposal.titleId
+      ? confidenceChip(proposal.confidence)
+      : null;
+  const saveLabel = saveRule.isPending
+    ? 'Saving...'
+    : (acceptLabel ?? (editingRule ? 'Save changes' : 'Save rule'));
 
-      <div className="view-body">
-        {/* AI preview result -- what the LLM proposed and why, cleared on
-            the next preview request. Purely informational; every field it
-            populated above is still freely editable before Save. */}
+  return (
+    <div className="editor">
+      <div className="editor-scroll">
+        {formError && (
+          <div className="banner danger" style={{ marginBottom: 0 }}>
+            <AlertTriangle size={16} />
+            <span>{formError}</span>
+          </div>
+        )}
+
+        <div className="editor-section">
+          <span className="editor-label">
+            Torrent name
+            {editingRule && <span className="badge info">Editing season {editingRule.season}</span>}
+          </span>
+          <div className="mono editor-raw">{highlightHomoglyphs(details.rawNameAtIngest)}</div>
+        </div>
+
+        {/* Which show */}
+        <div className="editor-section">
+          {selectedShow && (
+            <div className="show-card">
+              {selectedShow.posterUrl ? (
+                <img src={selectedShow.posterUrl} alt="" className="show-card-poster" />
+              ) : (
+                <div className="show-card-poster show-card-poster-empty" aria-hidden="true">
+                  {selectedShow.nameRu.charAt(0)}
+                </div>
+              )}
+              <div className="show-card-body">
+                {proposal && chip && (
+                  <span className="show-card-ai">
+                    <Sparkles size={13} /> AI suggestion
+                  </span>
+                )}
+                <h3>{selectedShow.nameRu}</h3>
+                <p>
+                  {[selectedShow.nameEn, selectedShow.year].filter(Boolean).join(' · ') ||
+                    'No original title or year'}
+                </p>
+                {proposal && chip && proposal.why && (
+                  <p className="show-card-why">Why: {proposal.why}</p>
+                )}
+              </div>
+              <div className="show-card-side">
+                {chip && <span className={`badge ${chip.variant}`}>{chip.label}</span>}
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setPickerOpen((open) => !open)}
+                >
+                  Change show
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pickerOpen && (
+            <div className="form-group" style={{ position: 'relative', marginBottom: 0 }}>
+              <label htmlFor="show-search">
+                {selectedShow ? 'Search for another show' : 'Find the show'}
+              </label>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <input
+                  id="show-search"
+                  type="text"
+                  placeholder="Search in Russian or English..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) =>
+                    e.key === 'Enter' && !e.ctrlKey && !e.metaKey && triggerSearch(searchQuery)
+                  }
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => triggerSearch(searchQuery)}
+                  aria-label="Search"
+                >
+                  {isSearching ? <RefreshCw className="spin" size={16} /> : <Search size={16} />}
+                </button>
+              </div>
+              {searchResults.length > 0 && (
+                <div className="dropdown-panel">
+                  {searchResults.map((show) => (
+                    <div
+                      key={show.tmdbId}
+                      className="dropdown-panel-item"
+                      onClick={() => {
+                        // A fresh pick, never a stale titleId from the
+                        // previously selected show -- the server resolves or
+                        // creates the title from tmdbId.
+                        setSelectedShow({
+                          tmdbId: show.tmdbId,
+                          nameRu: show.nameRu,
+                          nameEn: show.nameEn,
+                          year: show.year,
+                          posterUrl: show.posterUrl,
+                        });
+                        setSearchResults([]);
+                        setPickerOpen(false);
+                        setFormError(null);
+                      }}
+                    >
+                      {show.posterUrl ? (
+                        <img
+                          src={show.posterUrl}
+                          alt=""
+                          style={{ width: 30, height: 45, objectFit: 'cover', borderRadius: 4 }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: 30,
+                            height: 45,
+                            backgroundColor: 'var(--bg-main)',
+                            borderRadius: 4,
+                          }}
+                        />
+                      )}
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>{show.nameRu}</div>
+                        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                          {show.nameEn} {show.year ? `(${show.year})` : ''}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         {lastPreview && (
-          <div className={`banner ${lastPreview.tier === 'commit' ? 'success' : 'attention'}`}>
+          <div
+            className={`banner ${lastPreview.tier === 'commit' ? 'success' : 'attention'}`}
+            style={{ marginBottom: 0 }}
+          >
             {lastPreview.tier === 'commit' ? (
               <CheckCircle size={16} />
             ) : (
@@ -294,399 +491,202 @@ export function LabellerView({
             )}
             <span>
               <strong>
-                AI preview ({lastPreview.tier === 'commit' ? 'confident' : 'needs review'}):
+                AI ({lastPreview.tier === 'commit' ? 'confident' : 'needs your review'}):
               </strong>{' '}
               {lastPreview.reasoning}
             </span>
           </div>
         )}
 
-        {/* Validation Banners */}
-        {xizY && (
-          <div className={`banner ${fileCountWarning ? 'attention' : 'success'}`}>
-            {fileCountWarning ? (
-              <>
-                <AlertTriangle size={16} />
-                <span>
-                  <strong>File Count Warning:</strong> Torrent name declares{' '}
-                  <strong>
-                    {xizY.x} из {xizY.y}
-                  </strong>
-                  , but there are <strong>{activeFilesCount}</strong> active video files (excluding
-                  ignored ones).
-                </span>
-              </>
-            ) : (
-              <>
-                <CheckCircle size={16} />
-                <span>
-                  Torrent declares <strong>{xizY.x}</strong> episodes present. Matches active video
-                  file count exactly.
-                </span>
-              </>
+        {/* How episodes are numbered */}
+        <div className="editor-section">
+          <span className="editor-label">How are episodes numbered?</span>
+          <div className="editor-numbers">
+            <label className="number-field">
+              <span>Season</span>
+              <input
+                type="number"
+                min={1}
+                value={season}
+                onChange={(e) => setSeason(parseInt(e.target.value, 10) || 1)}
+              />
+            </label>
+            <label className="number-field">
+              <span>
+                {numberingMode === 'continuous' ? 'First file is episode' : 'Start at episode'}
+              </span>
+              <input
+                type="number"
+                min={1}
+                value={startEpisode}
+                onChange={(e) => setStartEpisode(parseInt(e.target.value, 10) || 1)}
+              />
+            </label>
+            {numberingMode === 'continuous' && (
+              <label className="number-field">
+                <span>Subtract</span>
+                <input
+                  type="number"
+                  value={absoluteOffset ?? ''}
+                  placeholder="e.g. 12"
+                  onChange={(e) => {
+                    const val = parseInt(e.target.value, 10);
+                    setAbsoluteOffset(isNaN(val) ? null : val);
+                  }}
+                />
+              </label>
+            )}
+            <label className="number-field">
+              <span>Sort files by</span>
+              <select value={sortMode} onChange={(e) => setSortMode(e.target.value as SortMode)}>
+                <option value="natural">Name (1, 2, 10)</option>
+                <option value="path">Folder path</option>
+              </select>
+            </label>
+          </div>
+          <div className="segmented" role="radiogroup" aria-label="Numbering">
+            {NUMBERING_OPTIONS.map((o) => (
+              <label key={o.value} className="segmented-option">
+                <input
+                  type="radio"
+                  name="numbering"
+                  value={o.value}
+                  checked={numberingMode === o.value}
+                  onChange={() => setNumberingMode(o.value)}
+                />
+                <span>{o.label}</span>
+              </label>
+            ))}
+          </div>
+          <p className="editor-hint">{selectedNumbering?.hint}</p>
+        </div>
+
+        {/* Live preview, also where per-file overrides live */}
+        <div className="editor-section">
+          <div className="preview-head">
+            <span className="editor-label" style={{ margin: 0 }}>
+              {previewError
+                ? 'Preview'
+                : `Preview: ${matchedCount} of ${videoFiles.length} files mapped${
+                    matchedCount > 0
+                      ? ` (S${String(season).padStart(2, '0')}E${String(firstEpisode).padStart(2, '0')} to E${String(lastEpisode).padStart(2, '0')})`
+                      : ''
+                  }`}
+            </span>
+            {xizY && (
+              <span className={`badge ${fileCountWarning ? 'attention' : 'success'}`}>
+                {fileCountWarning
+                  ? `Name says ${xizY.x} из ${xizY.y}, found ${activeFilesCount}`
+                  : `Matches "${xizY.x} из ${xizY.y}"`}
+              </span>
             )}
           </div>
-        )}
-
-        <div className="labeller-grid">
-          {/* Left Pane - Ingest Details & Files */}
-          <div className="labeller-pane">
-            <div className="pane-header">
-              <span>Ingested Files ({totalVideoFilesCount} video)</span>
-              <span className="mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                {hash?.substring(0, 8)}
-              </span>
+          {previewError ? (
+            <div className="banner danger" style={{ marginBottom: 0 }}>
+              <AlertTriangle size={16} />
+              <span>{previewError}</span>
             </div>
-            <div
-              className="pane-body"
-              style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
-            >
-              <div
-                style={{
-                  backgroundColor: 'var(--bg-main)',
-                  padding: '12px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--border)',
-                }}
-              >
-                <span
-                  style={{
-                    fontSize: '11px',
-                    color: 'var(--text-muted)',
-                    display: 'block',
-                    marginBottom: '4px',
-                  }}
-                >
-                  Raw Torrent Name
-                </span>
-                <div className="mono" style={{ fontSize: '13px', lineBreak: 'anywhere' }}>
-                  {highlightHomoglyphs(details.rawNameAtIngest)}
-                </div>
-              </div>
-
-              <div style={{ flex: 1, overflowY: 'auto' }}>
-                <table style={{ minWidth: '100%' }}>
-                  <thead>
-                    <tr>
-                      <th>Filename</th>
-                      <th style={{ width: '80px', textAlign: 'right' }}>Size</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {videoFiles.map((file) => (
-                      <tr key={file.id}>
-                        <td className="mono" style={{ fontSize: '12px', wordBreak: 'break-all' }}>
-                          {highlightHomoglyphs(file.rawPath)}
-                        </td>
-                        <td
-                          style={{
-                            textAlign: 'right',
-                            fontSize: '11px',
-                            color: 'var(--text-muted)',
-                          }}
+          ) : (
+            <div className="preview-list">
+              {shownFiles.map((file) => {
+                const resolved = previewMappings.find((m) => m.fileId === file.id);
+                const exceptionVal = exceptions[String(file.id)];
+                return (
+                  <div key={file.id} className="preview-row">
+                    <span className="mono preview-file">{highlightHomoglyphs(file.rawPath)}</span>
+                    <span className="preview-episode">
+                      {resolved ? (
+                        <span
+                          className="mono"
+                          style={{ color: 'var(--accent-info)', fontWeight: 600 }}
                         >
-                          {formatBytes(file.size)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-
-          {/* Right Pane - Rules Configuration */}
-          <div className="labeller-pane">
-            <div className="pane-header">
-              <span>Mapping Parameters</span>
-              {selectedShow?.tmdbId && (
-                <span className="badge info">TMDB: {selectedShow.tmdbId}</span>
-              )}
-            </div>
-            <div
-              className="pane-body"
-              style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
-            >
-              {/* Show Picker Search */}
-              <div className="form-group" style={{ position: 'relative' }}>
-                <label>Find TMDB Series</label>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <input
-                    type="text"
-                    placeholder="Search Cyrillic or English..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && triggerSearch(searchQuery)}
-                  />
-                  <button className="btn btn-secondary" onClick={() => triggerSearch(searchQuery)}>
-                    {isSearching ? (
-                      <RefreshCw className="animate-spin" size={16} />
-                    ) : (
-                      <Search size={16} />
-                    )}
-                  </button>
-                </div>
-
-                {/* Show Search Autocomplete Drawer */}
-                {searchResults.length > 0 && (
-                  <div className="dropdown-panel">
-                    {searchResults.map((show) => (
-                      <div
-                        key={show.tmdbId}
-                        className="dropdown-panel-item"
-                        onClick={() => {
-                          // A fresh pick from search, never a stale
-                          // titleId from whatever was previously selected
-                          // (e.g. when editing and switching to a
-                          // different show) -- the server resolves/creates
-                          // the title from tmdbId instead.
-                          setSelectedShow({
-                            tmdbId: show.tmdbId,
-                            nameRu: show.nameRu,
-                            nameEn: show.nameEn,
-                            year: show.year,
-                            posterUrl: show.posterUrl,
-                          });
-                          setSearchResults([]);
+                          S{String(resolved.season).padStart(2, '0')}E
+                          {String(resolved.episode).padStart(2, '0')}
+                        </span>
+                      ) : exceptionVal === 'ignore' ? (
+                        <span className="badge neutral">Skipped</span>
+                      ) : (
+                        <span style={{ color: 'var(--text-muted)' }}>Not mapped</span>
+                      )}
+                    </span>
+                    <span className="preview-override">
+                      <select
+                        aria-label={`Override for ${file.rawPath}`}
+                        value={
+                          exceptionVal === undefined
+                            ? 'none'
+                            : exceptionVal === 'ignore'
+                              ? 'ignore'
+                              : 'custom'
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === 'none') setException(file.id, 'none');
+                          else if (val === 'ignore') setException(file.id, 'ignore');
+                          else setException(file.id, 'custom', 1);
                         }}
                       >
-                        {show.posterUrl ? (
-                          <img
-                            src={show.posterUrl}
-                            alt=""
-                            style={{
-                              width: '30px',
-                              height: '45px',
-                              objectFit: 'cover',
-                              borderRadius: '4px',
-                            }}
-                          />
-                        ) : (
-                          <div
-                            style={{
-                              width: '30px',
-                              height: '45px',
-                              backgroundColor: 'var(--bg-main)',
-                              borderRadius: '4px',
-                            }}
-                          />
-                        )}
-                        <div>
-                          <div style={{ fontSize: '13px', fontWeight: 600 }}>{show.nameRu}</div>
-                          <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                            {show.nameEn} {show.year ? `(${show.year})` : ''}
-                          </div>
-                        </div>
-                      </div>
-                    ))}
+                        <option value="none">Automatic</option>
+                        <option value="ignore">Skip this file</option>
+                        <option value="custom">Set episode</option>
+                      </select>
+                      {typeof exceptionVal === 'object' && exceptionVal !== null && (
+                        <input
+                          type="number"
+                          min={1}
+                          aria-label="Episode number"
+                          value={exceptionVal.episode}
+                          onChange={(e) =>
+                            setException(file.id, 'custom', parseInt(e.target.value, 10) || 1)
+                          }
+                          style={{ width: 72 }}
+                        />
+                      )}
+                    </span>
                   </div>
-                )}
-              </div>
-
-              {/* Show selected metadata card */}
-              {selectedShow && (
-                <div className="meta-card">
-                  {selectedShow.posterUrl && (
-                    <img
-                      src={selectedShow.posterUrl}
-                      alt=""
-                      style={{
-                        width: '50px',
-                        height: '75px',
-                        objectFit: 'cover',
-                        borderRadius: '4px',
-                      }}
-                    />
-                  )}
-                  <div>
-                    <h4 style={{ margin: '0 0 4px 0', fontSize: '14px', fontWeight: 600 }}>
-                      {selectedShow.nameRu}
-                    </h4>
-                    <p style={{ margin: '0', fontSize: '12px', color: 'var(--text-muted)' }}>
-                      Original: {selectedShow.nameEn}
-                    </p>
-                    <p style={{ margin: '0', fontSize: '12px', color: 'var(--text-muted)' }}>
-                      Year: {selectedShow.year ?? 'N/A'}
-                    </p>
-                  </div>
-                  <button
-                    className="btn btn-secondary"
-                    style={{ marginLeft: 'auto', alignSelf: 'center', padding: '6px' }}
-                    onClick={() => setSelectedShow(null)}
-                  >
-                    Clear
-                  </button>
-                </div>
+                );
+              })}
+              {videoFiles.length > PREVIEW_COLLAPSED && (
+                <button
+                  type="button"
+                  className="preview-more"
+                  onClick={() => setShowAllFiles((v) => !v)}
+                >
+                  {showAllFiles ? 'Show fewer files' : `Show all ${videoFiles.length} files`}
+                </button>
               )}
-
-              {/* Controls layout */}
-              <div
-                className="labeller-controls-grid"
-                style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}
-              >
-                <div className="form-group">
-                  <label>Season</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={season}
-                    onChange={(e) => setSeason(parseInt(e.target.value, 10) || 1)}
-                  />
-                </div>
-                <div className="form-group">
-                  <label>Numbering Mode</label>
-                  <select
-                    value={numberingMode}
-                    onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
-                      setNumberingMode(
-                        e.target.value as 'sequential' | 'parsed' | 'continuous' | 'manual',
-                      )
-                    }
-                  >
-                    <option value="sequential">sequential</option>
-                    <option value="continuous">continuous</option>
-                    <option value="manual">manual</option>
-                    <option value="parsed">parsed</option>
-                  </select>
-                </div>
-                <div className="form-group">
-                  <label>Sort Mode</label>
-                  <select
-                    value={sortMode}
-                    onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
-                      setSortMode(e.target.value as 'natural' | 'path')
-                    }
-                  >
-                    <option value="natural">natural</option>
-                    <option value="path">path</option>
-                  </select>
-                </div>
-                <div className="form-group">
-                  <label>Start Episode</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={startEpisode}
-                    onChange={(e) => setStartEpisode(parseInt(e.target.value, 10) || 1)}
-                  />
-                </div>
-                {numberingMode === 'continuous' && (
-                  <div className="form-group">
-                    <label>Absolute Offset</label>
-                    <input
-                      type="number"
-                      value={absoluteOffset ?? ''}
-                      placeholder="e.g. 12"
-                      onChange={(e) => {
-                        const val = parseInt(e.target.value, 10);
-                        setAbsoluteOffset(isNaN(val) ? null : val);
-                      }}
-                    />
-                  </div>
-                )}
-              </div>
             </div>
-          </div>
-        </div>
-
-        {/* Live Preview Table */}
-        <div
-          style={{
-            marginTop: '24px',
-            border: '1px solid var(--border)',
-            borderRadius: '8px',
-            overflow: 'hidden',
-            backgroundColor: 'var(--bg-surface)',
-          }}
-        >
-          <div className="pane-header">
-            <span>Client-Side Live Preview (`expandRule` Run)</span>
-            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-              Updates instantly as rule settings or overrides change
-            </span>
-          </div>
-
-          <div style={{ padding: '16px', overflowX: 'auto' }}>
-            {previewError ? (
-              <div style={{ color: 'var(--accent-danger)', padding: '12px', fontSize: '13px' }}>
-                <strong>Preview Error:</strong> {previewError}
-              </div>
-            ) : (
-              <table style={{ width: '100%' }}>
-                <thead>
-                  <tr>
-                    <th>Filename</th>
-                    <th style={{ width: '120px', textAlign: 'center' }}>Resolved Episode</th>
-                    <th style={{ width: '220px', textAlign: 'right' }}>Exception Override</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {videoFiles.map((file) => {
-                    const resolvedMapping = previewMappings.find((m) => m.fileId === file.id);
-                    const exceptionVal = exceptions[String(file.id)];
-
-                    return (
-                      <tr key={file.id}>
-                        <td className="mono" style={{ fontSize: '12px' }}>
-                          {highlightHomoglyphs(file.rawPath)}
-                        </td>
-                        <td style={{ textAlign: 'center', fontWeight: 'bold' }}>
-                          {resolvedMapping ? (
-                            <span className="mono" style={{ color: 'var(--accent-info)' }}>
-                              S{String(resolvedMapping.season).padStart(2, '0')}E
-                              {String(resolvedMapping.episode).padStart(2, '0')}
-                            </span>
-                          ) : exceptionVal === 'ignore' ? (
-                            <span className="badge neutral">IGNORED</span>
-                          ) : (
-                            <span style={{ color: 'var(--text-dim)' }}>-</span>
-                          )}
-                        </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <div style={{ display: 'inline-flex', gap: '8px' }}>
-                            <select
-                              value={
-                                exceptionVal === undefined
-                                  ? 'none'
-                                  : exceptionVal === 'ignore'
-                                    ? 'ignore'
-                                    : 'custom'
-                              }
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                if (val === 'none') setException(file.id, 'none');
-                                else if (val === 'ignore') setException(file.id, 'ignore');
-                                else setException(file.id, 'custom', 1);
-                              }}
-                              style={{ width: '100px', padding: '4px' }}
-                            >
-                              <option value="none">None</option>
-                              <option value="ignore">Ignore File</option>
-                              <option value="custom">Episode Override</option>
-                            </select>
-
-                            {typeof exceptionVal === 'object' && exceptionVal !== null && (
-                              <input
-                                type="number"
-                                min={1}
-                                value={exceptionVal.episode}
-                                onChange={(e) =>
-                                  setException(file.id, 'custom', parseInt(e.target.value, 10) || 1)
-                                }
-                                style={{ width: '60px', padding: '4px' }}
-                              />
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
+          )}
         </div>
       </div>
-    </>
+
+      {/* Always visible: no scrolling past the preview to find Save */}
+      <div className="editor-actions">
+        <div className="editor-actions-left">
+          <button type="button" className="btn btn-secondary" onClick={onCancel}>
+            {skipLabel}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => previewWithAi.mutate()}
+            disabled={previewWithAi.isPending}
+            title="Asks the AI for a fresh suggestion and fills in the form. Nothing is saved until you accept."
+          >
+            <Sparkles size={14} />
+            {previewWithAi.isPending ? 'Asking... (up to a minute)' : 'Ask AI again'}
+          </button>
+        </div>
+        <button
+          type="button"
+          className="btn btn-primary btn-large"
+          onClick={handleSubmit}
+          disabled={saveRule.isPending}
+        >
+          {saveLabel}
+          <kbd className="kbd-hint">Ctrl Enter</kbd>
+        </button>
+      </div>
+    </div>
   );
 }

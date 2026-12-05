@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
   BrowserRouter,
   Navigate,
@@ -7,6 +7,7 @@ import {
   useLocation,
   useMatch,
   useNavigate,
+  useParams,
 } from 'react-router-dom';
 import {
   QueryClient,
@@ -16,16 +17,15 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import {
-  List,
-  Tag,
+  Inbox,
   FolderOpen,
   Activity,
   CheckCircle,
   AlertTriangle,
-  Rss,
   X,
   Box,
   LogOut,
+  RefreshCw,
 } from 'lucide-react';
 import { AuthProvider, LoginPage } from './auth.js';
 import { useAuth } from './useAuth.js';
@@ -49,11 +49,11 @@ import type {
   MatchFeedEntryResponse,
   RefreshFeedResponse,
 } from './types.js';
-import { QueueView } from './views/QueueView.js';
+import { buildInboxItems, inboxKeyFromParams, inboxPath, type InboxItem } from './inbox.js';
+import { InboxView } from './views/InboxView.js';
 import { LabellerView } from './views/LabellerView.js';
 import { LibraryView } from './views/LibraryView.js';
 import { HealthView } from './views/HealthView.js';
-import { FeedView } from './views/FeedView.js';
 import { TitleFormModal } from './views/TitleFormModal.js';
 import { RemapFilesModal } from './views/RemapFilesModal.js';
 
@@ -66,24 +66,45 @@ const queryClient = new QueryClient({
   },
 });
 
-type TabId = 'queue' | 'labeller' | 'library' | 'health' | 'feed';
-const VALID_TABS: TabId[] = ['queue', 'labeller', 'library', 'health', 'feed'];
+type TabId = 'inbox' | 'library' | 'system';
 
-// Old bookmarks and links used /admin/?tab=library. Each view now has its own
-// path (/admin/library), so the root redirects there; 'labeller' is excluded
-// because it needs a torrent hash in the path and would otherwise land on a
-// view with nothing selected.
+// Old bookmarks and links used /admin/?tab=library, and before that separate
+// paths for the retired Queue / Feed / Health tabs. All of them still land
+// somewhere sensible: Queue and Feed merged into the Inbox, Health became
+// System. The rule editor reached from the Library keeps its own path.
+const LEGACY_TAB_TARGET: Record<string, string> = {
+  queue: '/inbox',
+  feed: '/inbox',
+  labeller: '/inbox',
+  health: '/system',
+  inbox: '/inbox',
+  library: '/library',
+  system: '/system',
+};
+
 function LegacyTabRedirect() {
   const { search } = useLocation();
   const param = new URLSearchParams(search).get('tab');
-  const target =
-    param && param !== 'labeller' && VALID_TABS.includes(param as TabId) ? param : 'queue';
-  return <Navigate to={`/${target}`} replace />;
+  return <Navigate to={(param && LEGACY_TAB_TARGET[param]) || '/inbox'} replace />;
 }
 
-function tabFromPath(pathname: string): TabId | null {
+// /labeller/:hash with no ?rule= used to be the Queue's editor. That job is
+// the Inbox's now, so send old links there instead of a half-empty page.
+function LabellerRoute({ children }: { children: ReactNode }) {
+  const { hash } = useParams();
+  const { search } = useLocation();
+  if (!new URLSearchParams(search).get('rule')) {
+    return <Navigate to={hash ? `/inbox/torrent/${hash}` : '/inbox'} replace />;
+  }
+  return <>{children}</>;
+}
+
+function tabFromPath(pathname: string): TabId {
   const first = pathname.split('/')[1];
-  return VALID_TABS.includes(first as TabId) ? (first as TabId) : null;
+  // The rule editor is only reached from the Library's Edit button.
+  if (first === 'library' || first === 'labeller') return 'library';
+  if (first === 'system') return 'system';
+  return 'inbox';
 }
 
 interface ToastMessage {
@@ -98,38 +119,29 @@ function AdminApp() {
   const navigate = useNavigate();
   const location = useLocation();
   // The URL is the single source of truth for where the user is, so the
-  // browser's back/forward buttons work and every view is linkable. Each tab
-  // change is a real history entry (push), not a replaceState of ?tab=.
-  const activeTab: TabId = tabFromPath(location.pathname) ?? 'queue';
+  // browser's back/forward buttons work and every view is linkable.
+  const activeTab = tabFromPath(location.pathname);
   const labellerMatch = useMatch('/labeller/:hash');
-  const selectedTorrentHash = labellerMatch?.params.hash ?? null;
-  // ?rule=<id> means the Labeller was opened to edit an existing rule from the
-  // Library; without it, it is a fresh rule from the Queue. That also decides
-  // where Cancel/Save return to, so no separate "return tab" state is needed.
+  const inboxMatch = useMatch('/inbox/:kind/:id');
+  const selectedInboxKey = inboxKeyFromParams(inboxMatch?.params.kind, inboxMatch?.params.id);
+  // The editor needs the torrent's files whether it is open inline in the
+  // Inbox or as the Library's full-page editor.
+  const selectedTorrentHash =
+    labellerMatch?.params.hash ??
+    (inboxMatch?.params.kind === 'torrent' ? (inboxMatch.params.id ?? null) : null);
+  // ?rule=<id> means the editor was opened to change an existing rule from the
+  // Library; without it, it is a fresh rule from the Inbox.
   const editingRuleId = new URLSearchParams(location.search).get('rule');
-  const returnTab: 'queue' | 'library' = editingRuleId ? 'library' : 'queue';
-  const goTab = (tab: Exclude<TabId, 'labeller'>) => navigate(`/${tab}`);
-  const openLabeller = (hash: string, ruleId?: string) =>
-    navigate(`/labeller/${hash}${ruleId ? `?rule=${encodeURIComponent(ruleId)}` : ''}`);
-  // Last labeller path visited, so the Labeller nav item can return to it.
-  const lastLabellerPath = useRef<string | null>(null);
-  useEffect(() => {
-    if (activeTab === 'labeller') {
-      lastLabellerPath.current = location.pathname + location.search;
-    }
-  }, [activeTab, location.pathname, location.search]);
-  const goLabeller = () => {
-    if (lastLabellerPath.current) {
-      navigate(lastLabellerPath.current);
-    } else {
-      showToast('Please select a torrent from the Queue first.', 'error');
-    }
-  };
+  const goTab = (tab: TabId) => navigate(`/${tab}`);
+  const openLabeller = (hash: string, ruleId: string) =>
+    navigate(`/labeller/${hash}?rule=${encodeURIComponent(ruleId)}`);
   useTapTooltips();
 
-  // Lightweight toast notifications, replacing alert() for non-destructive
-  // mutation results. Destructive actions still use window.confirm() before
-  // firing -- toasts are for after-the-fact notice, not confirmation.
+  // Toasts replace alert() for mutation results. A success fades after a few
+  // seconds; an error stays until dismissed, because the ones that matter
+  // most (e.g. "rule saved but its mappings failed to rebuild") are exactly
+  // the ones nobody reads in 4 seconds. Destructive actions still use
+  // window.confirm() before firing.
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   // Mobile-only: the sidebar footer's account info, surfaced via the top
   // bar's avatar button instead (the sidebar is hidden below 769px).
@@ -137,11 +149,10 @@ function AdminApp() {
   const showToast = (message: string, variant: ToastMessage['variant'] = 'success') => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, message, variant }]);
-    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4000);
+    if (variant === 'success') {
+      setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4000);
+    }
   };
-
-  // Navigation index for queue
-  const [selectedQueueIdx, setSelectedQueueIdx] = useState<number>(0);
 
   // Queries
   const { data: queue = [], isLoading: isQueueLoading } = useQuery({
@@ -177,6 +188,8 @@ function AdminApp() {
     queryFn: () => apiFetch<FeedItem[]>('/api/feed?limit=200'),
   });
 
+  const inboxItems = buildInboxItems(queue, feed);
+
   const downloadFeedEntry = useMutation({
     mutationFn: (topicId: number) =>
       apiFetch<DownloadFeedEntryResponse>(`/api/feed/${topicId}/download`, { method: 'POST' }),
@@ -184,6 +197,8 @@ function AdminApp() {
       queryClient.invalidateQueries({ queryKey: ['feed'] });
       if (!result.success) {
         showToast(`Download failed: ${result.error ?? 'unknown error'}`, 'error');
+      } else {
+        showToast('Sent to TorBox. It is mapped on the next ingest.');
       }
     },
     onError: (err) => {
@@ -235,7 +250,7 @@ function AdminApp() {
     mutationFn: () => apiFetch<IngestRunResult>('/api/ingest/run', { method: 'POST' }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['health'] });
-      showToast('Ingest run triggered in the background.');
+      showToast('Ingest run started in the background.');
     },
     onError: (err) => {
       showToast(`Failed to trigger ingest: ${err.message}`, 'error');
@@ -249,11 +264,24 @@ function AdminApp() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       }),
-    onSuccess: (result) => {
+    onSuccess: (result, vars) => {
       queryClient.invalidateQueries({ queryKey: ['queue'] });
       queryClient.invalidateQueries({ queryKey: ['library'] });
       queryClient.invalidateQueries({ queryKey: ['torrentDetails'] });
-      navigate(`/${returnTab}`);
+      if (vars.ruleId) {
+        // Edited an existing rule from the Library: go back there.
+        navigate('/library');
+      } else if (selectedInboxKey === `torrent:${vars.torrentHash}`) {
+        // "Accept and next": the saved item is the one on screen, so move on
+        // to whatever followed it. `inboxItems` is the list as it was before
+        // this save, which is exactly the order the user was working through.
+        const idx = inboxItems.findIndex((i) => i.key === selectedInboxKey);
+        const next = inboxItems.slice(idx + 1).find((i) => i.key !== selectedInboxKey) ?? null;
+        navigate(next ? inboxPath(next) : '/inbox', { replace: true });
+      }
+      // else: saved from a list row's Accept while looking at another item;
+      // leave the user where they are.
+      //
       // The server responds 207 (still `res.ok`, so apiFetch treats it as
       // success) when the rule itself saved but rebuilding its mappings
       // failed -- e.g. two rules on one torrent whose file ranges overlap
@@ -262,12 +290,38 @@ function AdminApp() {
       // up with zero mappings.
       if (result.warning) {
         showToast(result.warning, 'error');
+      } else if (!vars.ruleId) {
+        showToast('Rule saved.');
       }
     },
     onError: (err) => {
       showToast(`Failed to save rule: ${err.message}`, 'error');
     },
   });
+
+  // Accept the server's own proposal verbatim (numbering/sort/startEpisode/
+  // absoluteOffset/exceptions and the already-resolved titleId) from a list
+  // row, without opening the editor. For an LLM proposal that is 'manual'
+  // numbering plus a per-file exceptions map, not the 'sequential' default.
+  const quickAccept = (item: Extract<InboxItem, { kind: 'torrent' }>) => {
+    const p = item.proposal;
+    // No resolved title means expandRule has nothing safe to run on; the
+    // editor is the only way to pick one.
+    if (!p || !p.titleId) {
+      showToast('No confirmed show for this one yet. Open it and pick the show.', 'error');
+      return;
+    }
+    saveRule.mutate({
+      torrentHash: item.hash,
+      season: p.proposedSeason,
+      numbering: p.numbering,
+      sort: p.sort,
+      startEpisode: p.startEpisode,
+      absoluteOffset: p.absoluteOffset,
+      exceptions: p.exceptions,
+      titleId: p.titleId,
+    });
+  };
 
   // Manual Library entry -- add a title with no torrent/rule attached, or
   // edit an existing one's name/year/poster/provider ids (the Library
@@ -346,7 +400,7 @@ function AdminApp() {
     },
   });
 
-  // Non-Russian Titles audit (Health tab) -- a manually-triggered scan, not
+  // Non-Russian Titles audit (System page) -- a manually-triggered scan, not
   // polled automatically like /health: it does one live TMDB call per
   // title with a tmdb_id, so it can take a while on a large library.
   // `enabled: false` + `refetch()` (rather than a useMutation wrapping the
@@ -379,81 +433,22 @@ function AdminApp() {
     },
   });
 
-  // Keyboard navigation listener in Queue
-  useEffect(() => {
-    if (activeTab !== 'queue' || queue.length === 0) return;
+  const inboxCount = inboxItems.length;
+  const lastIngestLabel = health?.lastIngestRun
+    ? new Date(health.lastIngestRun).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : null;
+  // On a phone, an open Inbox item is a full-screen editor with its own
+  // pinned action bar, so the app chrome (top bar, tab bar) steps aside.
+  const focusMode = selectedInboxKey !== null || labellerMatch !== null;
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-
-      switch (e.key) {
-        case 'j':
-        case 'ArrowDown':
-          e.preventDefault();
-          setSelectedQueueIdx((prev) => Math.min(prev + 1, queue.length - 1));
-          break;
-        case 'k':
-        case 'ArrowUp':
-          e.preventDefault();
-          setSelectedQueueIdx((prev) => Math.max(prev - 1, 0));
-          break;
-        case 'Enter': {
-          e.preventDefault();
-          const item = queue[selectedQueueIdx];
-          if (item) {
-            navigate(`/labeller/${item.hash}`);
-          }
-          break;
-        }
-        case 'a': {
-          e.preventDefault();
-          // Quick accept proposal
-          const target = queue[selectedQueueIdx];
-          if (target && target.proposal) {
-            if (!target.proposal.titleId) {
-              // No resolved title match to accept -- expandRule requires
-              // one, so there's nothing safe to save from here. Send the
-              // human to the Labeller to resolve the title first instead
-              // of fabricating a bare-name title that can never stream.
-              showToast(
-                'No confirmed title match yet for this proposal -- open the Labeller to resolve one.',
-                'error',
-              );
-              break;
-            }
-            const accept = window.confirm(
-              `Quick-accept proposal: "${target.proposal.title?.nameRu ?? target.proposal.proposedTitle}" (Season ${target.proposal.proposedSeason})?`,
-            );
-            if (accept) {
-              // Reuse the server's own proposal verbatim (numbering/sort/
-              // startEpisode/absoluteOffset/exceptions, and the already-
-              // resolved titleId) instead of guessing -- for an LLM
-              // proposal that's 'manual' numbering plus a per-file
-              // exceptions map, not the 'sequential' default this used to
-              // hardcode.
-              saveRule.mutate({
-                torrentHash: target.hash,
-                season: target.proposal.proposedSeason,
-                numbering: target.proposal.numbering,
-                sort: target.proposal.sort,
-                startEpisode: target.proposal.startEpisode,
-                absoluteOffset: target.proposal.absoluteOffset,
-                exceptions: target.proposal.exceptions,
-                titleId: target.proposal.titleId,
-              });
-            }
-          }
-          break;
-        }
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTab, queue, selectedQueueIdx, saveRule, navigate]);
+  const navItems: { id: TabId; label: string; icon: typeof Inbox; badge?: number }[] = [
+    { id: 'inbox', label: 'Inbox', icon: Inbox, badge: inboxCount },
+    { id: 'library', label: 'Library', icon: FolderOpen },
+    { id: 'system', label: 'System', icon: Activity },
+  ];
 
   return (
-    <div className="app-container">
+    <div className={`app-container ${focusMode ? 'focus-mode' : ''}`}>
       {/* Sidebar */}
       <div className="sidebar">
         <div className="sidebar-header">
@@ -461,88 +456,54 @@ function AdminApp() {
             <Box size={16} />
           </div>
           <div className="sidebar-header-text">
-            <h1>TorBox RU Addon</h1>
-            <span>Self-hosted Russian TV Mapper</span>
+            <h1>TorBox RU</h1>
+            <span>Russian TV mapper</span>
           </div>
         </div>
 
-        <div className="sidebar-menu">
-          <button
-            className={`sidebar-item ${activeTab === 'queue' ? 'active' : ''}`}
-            onClick={() => goTab('queue')}
-          >
-            <List size={16} />
-            Queue
-            {queue.length > 0 && (
-              <span className="badge neutral" style={{ marginLeft: 'auto' }}>
-                {queue.length}
-              </span>
-            )}
-          </button>
-          <button
-            className={`sidebar-item ${activeTab === 'labeller' ? 'active' : ''}`}
-            onClick={goLabeller}
-          >
-            <Tag size={16} />
-            Labeller
-          </button>
-          <button
-            className={`sidebar-item ${activeTab === 'library' ? 'active' : ''}`}
-            onClick={() => goTab('library')}
-          >
-            <FolderOpen size={16} />
-            Library
-          </button>
-          <button
-            className={`sidebar-item ${activeTab === 'health' ? 'active' : ''}`}
-            onClick={() => goTab('health')}
-          >
-            <Activity size={16} />
-            Health Status
-          </button>
-          <button
-            className={`sidebar-item ${activeTab === 'feed' ? 'active' : ''}`}
-            onClick={() => goTab('feed')}
-          >
-            <Rss size={16} />
-            RuTracker Feed
-            {feed.filter((f) => !f.downloadedAt).length > 0 && (
-              <span className="badge neutral" style={{ marginLeft: 'auto' }}>
-                {feed.filter((f) => !f.downloadedAt).length}
-              </span>
-            )}
-          </button>
-        </div>
+        <nav className="sidebar-menu" aria-label="Main">
+          {navItems.map(({ id, label, icon: Icon, badge }) => (
+            <button
+              key={id}
+              className={`sidebar-item ${activeTab === id ? 'active' : ''}`}
+              aria-current={activeTab === id ? 'page' : undefined}
+              onClick={() => goTab(id)}
+            >
+              <Icon size={16} />
+              {label}
+              {badge !== undefined && badge > 0 && (
+                <span className="badge info" style={{ marginLeft: 'auto' }}>
+                  {badge}
+                </span>
+              )}
+            </button>
+          ))}
+        </nav>
 
         <div className="sidebar-footer">
-          <span style={{ fontSize: '11px', color: 'var(--text-dim)' }}>v0.1.0 • ARM64</span>
-          {health?.lastIngestRun && (
-            <span style={{ fontSize: '11px', color: 'var(--text-dim)' }}>
-              Ingested{' '}
-              {new Date(health.lastIngestRun).toLocaleTimeString([], {
-                hour: '2-digit',
-                minute: '2-digit',
-              })}
+          <div className="sync-card">
+            <span className="sync-card-status">
+              <span className={`sync-dot ${health?.lastIngestRun ? 'ok' : 'idle'}`} />
+              {lastIngestLabel ? `Synced ${lastIngestLabel}` : 'Never synced'}
             </span>
-          )}
+            <button
+              className="btn btn-secondary"
+              style={{ padding: '4px 8px', fontSize: '12px', width: '100%' }}
+              onClick={() => triggerIngest.mutate()}
+              disabled={triggerIngest.isPending}
+            >
+              <RefreshCw size={12} className={triggerIngest.isPending ? 'spin' : undefined} />
+              {triggerIngest.isPending ? 'Running...' : 'Run now'}
+            </button>
+          </div>
           {user && (
             <>
-              <span
-                style={{
-                  fontSize: '11px',
-                  color: 'var(--text-dim)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  maxWidth: '100%',
-                }}
-                title={user.email}
-              >
+              <span className="sidebar-email" title={user.email}>
                 {user.email}
               </span>
               <button
                 className="btn btn-secondary"
-                style={{ padding: '4px 8px', fontSize: '11px', width: '100%' }}
+                style={{ padding: '4px 8px', fontSize: '12px', width: '100%' }}
                 onClick={() => logout()}
               >
                 <LogOut size={12} style={{ marginRight: '6px' }} />
@@ -560,7 +521,7 @@ function AdminApp() {
           <div className="sidebar-brand-mark">
             <Box size={16} />
           </div>
-          <h1>TorBox RU Addon</h1>
+          <h1>TorBox RU</h1>
         </div>
         <button
           className="mobile-avatar-btn"
@@ -576,31 +537,46 @@ function AdminApp() {
         <Routes>
           <Route path="/" element={<LegacyTabRedirect />} />
           <Route
-            path="/queue"
+            path="/inbox/:kind?/:id?"
             element={
-              <QueueView
-                queue={queue}
-                isLoading={isQueueLoading}
-                selectedIdx={selectedQueueIdx}
-                setSelectedIdx={setSelectedQueueIdx}
-                onSelect={(hash) => openLabeller(hash)}
-                triggerIngest={triggerIngest}
-                lastIngestRun={health?.lastIngestRun ?? null}
+              <InboxView
+                items={inboxItems}
+                isLoading={isQueueLoading || isFeedLoading}
+                selectedKey={selectedInboxKey}
+                onOpen={(item, replace) =>
+                  navigate(item ? inboxPath(item) : '/inbox', { replace: replace ?? false })
+                }
+                onQuickAccept={quickAccept}
+                details={torrentDetails}
+                isDetailsLoading={isDetailsLoading}
+                saveRule={saveRule}
+                library={library}
+                downloadFeedEntry={downloadFeedEntry}
+                matchFeedEntry={matchFeedEntry}
+                refreshFeed={refreshFeed}
               />
             }
           />
           <Route
             path="/labeller/:hash"
             element={
-              <LabellerView
-                key={selectedTorrentHash}
-                hash={selectedTorrentHash}
-                details={torrentDetails}
-                isLoading={isDetailsLoading}
-                saveRule={saveRule}
-                initialRuleId={editingRuleId}
-                onCancel={() => navigate(`/${returnTab}`)}
-              />
+              <LabellerRoute>
+                <div className="main-page">
+                  <div className="view-header">
+                    <h2>Edit mapping</h2>
+                  </div>
+                  <LabellerView
+                    key={`${selectedTorrentHash}:${editingRuleId}`}
+                    hash={selectedTorrentHash}
+                    details={torrentDetails}
+                    isLoading={isDetailsLoading}
+                    saveRule={saveRule}
+                    initialRuleId={editingRuleId}
+                    skipLabel="Cancel"
+                    onCancel={() => navigate('/library')}
+                  />
+                </div>
+              </LabellerRoute>
             }
           />
           <Route
@@ -617,7 +593,7 @@ function AdminApp() {
             }
           />
           <Route
-            path="/health"
+            path="/system"
             element={
               <HealthView
                 health={health}
@@ -635,67 +611,31 @@ function AdminApp() {
               />
             }
           />
-          <Route
-            path="/feed"
-            element={
-              <FeedView
-                feed={feed}
-                isLoading={isFeedLoading}
-                downloadFeedEntry={downloadFeedEntry}
-                matchFeedEntry={matchFeedEntry}
-                refreshFeed={refreshFeed}
-                library={library}
-              />
-            }
-          />
-          <Route path="*" element={<Navigate to="/queue" replace />} />
+          {/* Retired tab paths keep working. */}
+          <Route path="/queue" element={<Navigate to="/inbox" replace />} />
+          <Route path="/feed" element={<Navigate to="/inbox" replace />} />
+          <Route path="/health" element={<Navigate to="/system" replace />} />
+          <Route path="*" element={<Navigate to="/inbox" replace />} />
         </Routes>
       </div>
 
       {/* Bottom tab bar -- mobile-only equivalent of the sidebar menu. */}
-      <nav className="bottom-nav">
+      <nav className="bottom-nav" aria-label="Main">
         <div className="bottom-nav-inner">
-          <button
-            className={`bottom-nav-item ${activeTab === 'queue' ? 'active' : ''}`}
-            onClick={() => goTab('queue')}
-          >
-            <List size={19} />
-            Queue
-            {queue.length > 0 && <span className="bottom-nav-item-badge">{queue.length}</span>}
-          </button>
-          <button
-            className={`bottom-nav-item ${activeTab === 'labeller' ? 'active' : ''}`}
-            onClick={goLabeller}
-          >
-            <Tag size={19} />
-            Labeller
-          </button>
-          <button
-            className={`bottom-nav-item ${activeTab === 'library' ? 'active' : ''}`}
-            onClick={() => goTab('library')}
-          >
-            <FolderOpen size={19} />
-            Library
-          </button>
-          <button
-            className={`bottom-nav-item ${activeTab === 'health' ? 'active' : ''}`}
-            onClick={() => goTab('health')}
-          >
-            <Activity size={19} />
-            Health
-          </button>
-          <button
-            className={`bottom-nav-item ${activeTab === 'feed' ? 'active' : ''}`}
-            onClick={() => goTab('feed')}
-          >
-            <Rss size={19} />
-            Feed
-            {feed.filter((f) => !f.downloadedAt).length > 0 && (
-              <span className="bottom-nav-item-badge">
-                {feed.filter((f) => !f.downloadedAt).length}
-              </span>
-            )}
-          </button>
+          {navItems.map(({ id, label, icon: Icon, badge }) => (
+            <button
+              key={id}
+              className={`bottom-nav-item ${activeTab === id ? 'active' : ''}`}
+              aria-current={activeTab === id ? 'page' : undefined}
+              onClick={() => goTab(id)}
+            >
+              <Icon size={20} />
+              {label}
+              {badge !== undefined && badge > 0 && (
+                <span className="bottom-nav-item-badge">{badge}</span>
+              )}
+            </button>
+          ))}
         </div>
       </nav>
 
@@ -707,7 +647,11 @@ function AdminApp() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h3>Account</h3>
-              <button className="icon-btn" onClick={() => setAccountSheetOpen(false)}>
+              <button
+                className="icon-btn"
+                aria-label="Close"
+                onClick={() => setAccountSheetOpen(false)}
+              >
                 <X size={16} />
               </button>
             </div>
@@ -721,13 +665,7 @@ function AdminApp() {
               <div className="form-group" style={{ marginBottom: 0 }}>
                 <label>Status</label>
                 <div style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-                  {health?.lastIngestRun
-                    ? `Last ingested ${new Date(health.lastIngestRun).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}`
-                    : 'Never ingested'}{' '}
-                  • v0.1.0
+                  {lastIngestLabel ? `Last ingested ${lastIngestLabel}` : 'Never ingested'}
                 </div>
               </div>
             </div>
@@ -783,7 +721,7 @@ function AdminApp() {
       )}
 
       {/* Toasts */}
-      <div className="toast-container">
+      <div className="toast-container" role="status" aria-live="polite">
         {toasts.map((t) => (
           <div key={t.id} className={`toast toast-${t.variant}`}>
             {t.variant === 'success' ? (
@@ -794,6 +732,7 @@ function AdminApp() {
             <span style={{ flex: 1 }}>{t.message}</span>
             <button
               className="icon-btn"
+              aria-label="Dismiss"
               style={{ border: 'none', background: 'transparent', padding: 2 }}
               onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
             >
