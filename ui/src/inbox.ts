@@ -1,4 +1,4 @@
-import type { FeedItem, QueueItem } from './types.js';
+import type { FeedItem, LibraryItem, QueueItem } from './types.js';
 
 // The Inbox is the one place a human is asked to decide something. It merges
 // what used to live in three tabs: unmapped torrents (Queue), RuTracker
@@ -17,6 +17,10 @@ export type TorrentInboxItem = {
   // True once the proposal resolved to a real title. Without one there is
   // nothing safe to accept (expandRule needs a title), so it needs a human.
   matched: boolean;
+  russian: boolean;
+  // The show looks like one already in the Library (new season or re-upload
+  // of something you follow), as opposed to a brand new title.
+  inLibrary: boolean;
 };
 
 export type FeedInboxItem = {
@@ -25,6 +29,8 @@ export type FeedInboxItem = {
   topicId: number;
   feed: FeedItem;
   matched: boolean;
+  russian: boolean;
+  inLibrary: boolean;
 };
 
 export type InboxItem = TorrentInboxItem | FeedInboxItem;
@@ -33,16 +39,56 @@ export type InboxItem = TorrentInboxItem | FeedInboxItem;
 // Queue table used for its green confidence badge.
 export const CONFIDENT_THRESHOLD = 0.8;
 
-export function buildInboxItems(queue: QueueItem[], feed: FeedItem[]): InboxItem[] {
-  const torrents: TorrentInboxItem[] = queue.map((q) => ({
-    kind: 'torrent',
-    key: `torrent:${q.hash}`,
-    hash: q.hash,
-    raw: q.rawNameAtIngest,
-    fileCount: q.fileCount,
-    proposal: q.proposal ?? null,
-    matched: Boolean(q.proposal?.titleId),
-  }));
+// "Russian titled" means the release name is mostly Cyrillic. Three letters is
+// the floor so a Latin name with one stray homoglyph does not count, and a
+// Russian one with a Latin tag ("WEB-DL") still does.
+export function isRussianName(name: string): boolean {
+  return (name.match(/[\u0400-\u04FF]/g) ?? []).length >= 3;
+}
+
+// Loose comparison key: case, ё/е and punctuation differences must not hide a
+// match between a release's title and a Library name.
+function normaliseName(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^a-zа-я0-9]+/g, '');
+}
+
+export function buildInboxItems(
+  queue: QueueItem[],
+  feed: FeedItem[],
+  library: LibraryItem[],
+): InboxItem[] {
+  const libraryIds = new Set(library.map((l) => l.id));
+  const libraryNames = new Set(
+    library.flatMap((l) => [l.nameRu, l.nameEn ?? '', ...l.aliases].map(normaliseName)),
+  );
+  libraryNames.delete('');
+
+  const torrents: TorrentInboxItem[] = queue
+    .map((q): TorrentInboxItem => {
+      const p = q.proposal ?? null;
+      return {
+        kind: 'torrent',
+        key: `torrent:${q.hash}`,
+        hash: q.hash,
+        raw: q.rawNameAtIngest,
+        fileCount: q.fileCount,
+        proposal: p,
+        matched: Boolean(p?.titleId),
+        russian: isRussianName(q.rawNameAtIngest),
+        // Either the proposal resolved to a title that is already in the
+        // Library, or (for an unresolved one) its proposed name equals a
+        // Library name or alias.
+        inLibrary:
+          (p?.titleId != null && libraryIds.has(p.titleId)) ||
+          (p?.proposedTitle != null && libraryNames.has(normaliseName(p.proposedTitle))),
+      };
+    })
+    // Likely-already-followed shows first. Array.sort is stable, so server
+    // order is kept inside each group.
+    .sort((a, b) => Number(b.inLibrary) - Number(a.inLibrary));
 
   // A feed entry needs attention when it has no show yet (the human must
   // pick one) or it is matched but not downloaded and its episode is not
@@ -56,12 +102,15 @@ export function buildInboxItems(queue: QueueItem[], feed: FeedItem[]): InboxItem
       topicId: f.topicId,
       feed: f,
       matched: f.titleId !== null,
+      russian: isRussianName(f.rawTitle),
+      // A matched feed entry is matched against a Library title by definition.
+      inLibrary: f.titleId !== null,
     }));
 
   const unmatchedFeed = feedItems.filter((i) => !i.matched);
   const matchedFeed = feedItems.filter((i) => i.matched);
-  // Torrents first (they block playback), then the entries needing a show,
-  // then plain new episodes. Server order is kept within each group.
+  // Torrents first (they block playback; ones that look like Library shows
+  // lead), then the entries needing a show, then plain new episodes.
   return [...torrents, ...unmatchedFeed, ...matchedFeed];
 }
 

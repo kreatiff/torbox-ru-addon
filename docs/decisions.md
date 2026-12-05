@@ -223,3 +223,12 @@ A UX review of the old five-tab UI found: "needs a human" work split across Queu
 | **`--text-dim` raised from `#5c6370` to `#8a929c`.** | The old value was about 3.3:1 on the page background, under the 4.5:1 minimum, and is used for 11-12px text. |
 
 Not done: the per-rule "Remap files" dialog and the editor's per-file overrides still overlap (both write rule exceptions). Merging them needs a decision about whether Library should link into the editor's preview list instead.
+
+## Inbox: Russian titles first, Library matches first
+
+| Decision | Why |
+| --- | --- |
+| **The Inbox hides releases whose name is not Russian by default**; a "Show all" checkbox reveals them and is remembered in `localStorage` (`inbox.showAll`). "Russian" means at least three Cyrillic letters in the release name (`isRussianName` in `ui/src/inbox.ts`). | This addon exists for Russian TV, so non-Russian torrents are mostly noise. The three-letter floor keeps a Latin name with one stray homoglyph out while a Russian name with Latin tags like "WEB-DL" stays in. It is a heuristic on the name, not a language lookup. |
+| **An item opened by direct link stays visible** even if the language filter would hide it. | Otherwise the page would jump to a different item. |
+| **Torrents that look already-followed sort first** and carry an "In your Library" chip. A torrent counts when its proposal's `titleId` is a Library title, or its proposed name equals a Library name, original name or alias (case, ё/е and punctuation ignored). Feed entries that are matched are in the Library by definition. | A new season or re-upload of a followed show is the likeliest thing to want accepted, and the quickest. Matching is at show level, not season level, so the chip does not claim the season is missing or present. |
+| "Accept and next" advances through the language-filtered list. | It should never land on an item the user has chosen not to see. |

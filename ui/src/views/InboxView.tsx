@@ -45,6 +45,10 @@ const FILTERS: { id: InboxFilter; label: string }[] = [
 
 interface InboxViewProps {
   items: InboxItem[];
+  // Items the Russian-only default is hiding, and the switch to reveal them.
+  hiddenCount: number;
+  showAll: boolean;
+  onShowAllChange: (value: boolean) => void;
   isLoading: boolean;
   selectedKey: string | null;
   // `replace` is used for automatic selection so Back does not bounce
@@ -66,6 +70,9 @@ interface InboxViewProps {
 
 export function InboxView({
   items,
+  hiddenCount,
+  showAll,
+  onShowAllChange,
   isLoading,
   selectedKey,
   onOpen,
@@ -184,6 +191,18 @@ export function InboxView({
               </button>
             ))}
           </div>
+          <label className="inbox-language">
+            <input
+              type="checkbox"
+              checked={showAll}
+              onChange={(e) => onShowAllChange(e.target.checked)}
+            />
+            <span>
+              {showAll ? 'Showing all languages' : 'Russian titles only'}
+              {!showAll && hiddenCount > 0 && <em> · {hiddenCount} hidden</em>}
+            </span>
+            <strong>Show all</strong>
+          </label>
         </div>
 
         <div className="inbox-scroll">
@@ -194,7 +213,11 @@ export function InboxView({
               icon={CheckCircle}
               iconColor="var(--accent-success)"
               title="All caught up"
-              description="No torrents to label and no new episodes. New ones appear here after the next ingest."
+              description={
+                hiddenCount > 0
+                  ? `Nothing Russian-titled is waiting. ${hiddenCount} other item${hiddenCount === 1 ? ' is' : 's are'} hidden; turn on Show all to see ${hiddenCount === 1 ? 'it' : 'them'}.`
+                  : 'No torrents to label and no new episodes. New ones appear here after the next ingest.'
+              }
             />
           ) : visible.length === 0 ? (
             <p className="panel-empty">Nothing matches this filter.</p>
@@ -307,6 +330,7 @@ function InboxRow({
   const chips =
     item.kind === 'torrent' ? (
       <>
+        {item.inLibrary && <span className="badge info">In your Library</span>}
         {item.proposal && item.matched && (
           <span className="badge neutral">
             S{item.proposal.proposedSeason} · {item.fileCount} files

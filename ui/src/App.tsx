@@ -188,7 +188,23 @@ function AdminApp() {
     queryFn: () => apiFetch<FeedItem[]>('/api/feed?limit=200'),
   });
 
-  const inboxItems = buildInboxItems(queue, feed);
+  const allInboxItems = buildInboxItems(queue, feed, library);
+  // The Inbox shows Russian-titled releases first and by default; "Show all"
+  // reveals the rest. The choice is remembered because it is a standing
+  // preference, not a per-visit one.
+  const [showAllInbox, setShowAllInbox] = useState(
+    () => localStorage.getItem('inbox.showAll') === '1',
+  );
+  const changeShowAll = (value: boolean) => {
+    setShowAllInbox(value);
+    localStorage.setItem('inbox.showAll', value ? '1' : '0');
+  };
+  // An item opened by link stays visible even if the language filter would
+  // hide it; otherwise the page would silently jump to a different item.
+  const inboxItems = allInboxItems.filter(
+    (i) => showAllInbox || i.russian || i.key === selectedInboxKey,
+  );
+  const hiddenInboxCount = allInboxItems.length - inboxItems.length;
 
   const downloadFeedEntry = useMutation({
     mutationFn: (topicId: number) =>
@@ -541,6 +557,9 @@ function AdminApp() {
             element={
               <InboxView
                 items={inboxItems}
+                hiddenCount={hiddenInboxCount}
+                showAll={showAllInbox}
+                onShowAllChange={changeShowAll}
                 isLoading={isQueueLoading || isFeedLoading}
                 selectedKey={selectedInboxKey}
                 onOpen={(item, replace) =>

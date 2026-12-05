@@ -2265,3 +2265,36 @@ textarea:focus {
     min-height: 48px;
   }
 }
+
+.inbox-language {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.inbox-language input {
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent-info);
+}
+
+.inbox-language span {
+  flex: 1;
+}
+
+.inbox-language em {
+  font-style: normal;
+  color: var(--accent-attention);
+}
+
+.inbox-language strong {
+  color: var(--text-main);
+  font-weight: 600;
+}
