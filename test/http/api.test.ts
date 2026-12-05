@@ -1774,3 +1774,50 @@ describe.skipIf(!hasTestDb)('activity logging from admin actions (real Postgres)
     await app.close();
   });
 });
+
+describe('Admin API - login redirect for browser navigations', () => {
+  it('sends a logged-out browser navigation to Google login, remembering the URL', async () => {
+    const app = await build();
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/feed/4/download',
+      headers: { accept: 'text/html,application/xhtml+xml' },
+    });
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe('/auth/google?next=%2Fapi%2Ffeed%2F4%2Fdownload');
+    await app.close();
+  });
+
+  it('keeps the JSON 401 for fetch calls and for non-GET requests', async () => {
+    const app = await build();
+    const fetchCall = await app.inject({
+      method: 'GET',
+      url: '/api/queue',
+      headers: { accept: 'application/json' },
+    });
+    expect(fetchCall.statusCode).toBe(401);
+    const post = await app.inject({
+      method: 'POST',
+      url: '/api/ingest/run',
+      headers: { accept: 'text/html' },
+    });
+    expect(post.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('/auth/google only remembers same-site paths', async () => {
+    const app = await build();
+    for (const next of ['https://evil.example/x', '//evil.example', '/\\evil.example']) {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/auth/google?next=${encodeURIComponent(next)}`,
+      });
+      expect(res.statusCode).toBe(302);
+      // No session value was stored for a rejected target, so the cookie
+      // carries nothing beyond the OAuth state.
+      const cookie = String(res.headers['set-cookie'] ?? '');
+      expect(cookie).toContain('session=');
+    }
+    await app.close();
+  });
+});

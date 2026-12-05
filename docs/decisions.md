@@ -244,3 +244,10 @@ Not done: the per-rule "Remap files" dialog and the editor's per-file overrides 
 | **Ingest failures are logged in `runIngestDeduped`'s catch and rethrown.** | The scheduler only wrote them to the server log. The failure now shows in the app, and callers still see the error. |
 | **Retention is 90 days**, pruned at the end of every ingest run (`pruneActivity`). | An always-on log that records every run grows forever. It is a history to glance at, not an audit store. |
 | **The Activity page replaces System's "Recent Activity" panel** and filters by outcome (Added to Library, Needs review, New downloads, Your actions, Problems) via `GET /api/activity?kinds=a,b`, grouped by day. | A 320px scrolling box on the System page was not somewhere to check what happened overnight. |
+
+## Logged-out links go through login, then continue
+
+| Decision | Why |
+| --- | --- |
+| **`verifySession` redirects a logged-out `GET` that accepts `text/html` to `/auth/google?next=<original url>`**; every other unauthenticated request keeps the JSON 401. | The Discord download link is a plain browser navigation and used to dead-end on `{"error":"Unauthorized"}`. The admin UI's `fetch` calls never ask for HTML and rely on the 401 to show their own login screen, and a POST must not be replayed after a redirect. |
+| **`next` is stored in the session as `returnTo`, accepted only if it is a same-site absolute path** (starts with `/`, not `//`, no backslash), and consumed in the OAuth callback. | Anything else would make login an open redirect. Consuming it once stops a later plain login from replaying an old link. The download itself is idempotent, so landing on it after login is safe. |

@@ -14,6 +14,9 @@ declare module '@fastify/secure-session' {
     user: SessionUser;
     oauthState: string;
     codeVerifier: string;
+    // Where to land after login, set when an auth-gated link (e.g. the Discord
+    // download link) was opened while logged out.
+    returnTo: string;
   }
 }
 
@@ -32,8 +35,20 @@ function codeChallenge(verifier: string): string {
   return base64UrlEncode(createHash('sha256').update(verifier).digest());
 }
 
+// Only same-site absolute paths: anything else (a full URL, `//host`, a
+// backslash trick) would turn the login redirect into an open redirect.
+function safeReturnPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null;
+  return value;
+}
+
 export async function registerAuth(app: FastifyInstance): Promise<void> {
   app.get('/auth/google', async (request, reply) => {
+    const next = safeReturnPath((request.query as { next?: string }).next);
+    // Always written (possibly cleared) so a stale value from an abandoned
+    // earlier attempt cannot redirect a later plain login.
+    request.session.set('returnTo', next ?? undefined);
     const state = base64UrlEncode(randomBytes(32));
     const codeVerifier = generateCodeVerifier();
 
@@ -130,7 +145,10 @@ export async function registerAuth(app: FastifyInstance): Promise<void> {
       picture: payload.picture ?? null,
     });
 
-    return reply.redirect('/admin/');
+    // One-shot: consumed here so a later plain login doesn't replay it.
+    const returnTo = request.session.get('returnTo');
+    request.session.set('returnTo', undefined);
+    return reply.redirect(safeReturnPath(returnTo) ?? '/admin/');
   });
 
   app.get('/auth/me', async (request, reply) => {
@@ -150,6 +168,14 @@ export async function registerAuth(app: FastifyInstance): Promise<void> {
 export async function verifySession(request: FastifyRequest, reply: FastifyReply): Promise<void> {
   const user = request.session.get('user');
   if (!user) {
+    // A person following a link (the Discord download link) sends a browser
+    // navigation, which accepts HTML; the admin UI's fetch calls do not. Send
+    // the former to log in and then back to the same URL, and keep the JSON
+    // 401 for the latter, which the UI relies on to show its own login screen.
+    if (request.method === 'GET' && request.headers.accept?.includes('text/html')) {
+      await reply.redirect(`/auth/google?next=${encodeURIComponent(request.url)}`);
+      return;
+    }
     await reply.code(401).send({ error: 'Unauthorized' });
   }
 }
