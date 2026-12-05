@@ -28,6 +28,11 @@ export function TitleFormModal({
   const [nameEn, setNameEn] = useState(initial?.nameEn ?? '');
   const [year, setYear] = useState(initial?.year != null ? String(initial.year) : '');
   const [posterUrl, setPosterUrl] = useState(initial?.posterUrl ?? '');
+  // Edit-only: the Stremio `meta` poster (preferred over the TMDB one above
+  // when set) and extra names the feed matcher / torrent-name resolver also
+  // accept. One alias per line.
+  const [kinopoiskPosterUrl, setKinopoiskPosterUrl] = useState(initial?.kinopoiskPosterUrl ?? '');
+  const [aliasesText, setAliasesText] = useState((initial?.aliases ?? []).join('\n'));
   const [tmdbId, setTmdbId] = useState(initial?.tmdbId != null ? String(initial.tmdbId) : '');
   const [imdbId, setImdbId] = useState(initial?.imdbId ?? '');
   const [tvdbId, setTvdbId] = useState(initial?.tvdbId != null ? String(initial.tvdbId) : '');
@@ -111,6 +116,17 @@ export function TitleFormModal({
       tmdbId: tmdbId ? Number(tmdbId) : null,
       imdbId: imdbId.trim() || null,
       tvdbId: tvdbId ? Number(tvdbId) : null,
+      // The server rejects nothing here for 'add' (POST /titles ignores
+      // both), but sending them there would look like they were saved.
+      ...(mode === 'edit'
+        ? {
+            kinopoiskPosterUrl: kinopoiskPosterUrl.trim() || null,
+            aliases: aliasesText
+              .split('\n')
+              .map((a) => a.trim())
+              .filter((a) => a.length > 0),
+          }
+        : {}),
     });
   };
 
@@ -203,6 +219,35 @@ export function TitleFormModal({
             <label>Poster URL</label>
             <input type="text" value={posterUrl} onChange={(e) => setPosterUrl(e.target.value)} />
           </div>
+
+          {mode === 'edit' ? (
+            <>
+              <div className="form-group">
+                <label>Kinopoisk poster URL</label>
+                <input
+                  type="text"
+                  value={kinopoiskPosterUrl}
+                  onChange={(e) => setKinopoiskPosterUrl(e.target.value)}
+                />
+                <span className="form-hint">
+                  Used for the Stremio detail page in preference to the poster above. Leave blank to
+                  fall back to it.
+                </span>
+              </div>
+              <div className="form-group">
+                <label>Aliases (one per line)</label>
+                <textarea
+                  rows={3}
+                  value={aliasesText}
+                  onChange={(e) => setAliasesText(e.target.value)}
+                />
+                <span className="form-hint">
+                  Other names this show goes by on RuTracker. The feed matcher and torrent-name
+                  lookup accept these in addition to the names above.
+                </span>
+              </div>
+            </>
+          ) : null}
 
           <div className="form-row" style={{ gridTemplateColumns: '1fr 1fr 1fr' }}>
             <div className="form-group">

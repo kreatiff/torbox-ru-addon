@@ -43,7 +43,7 @@ npm test
 1. TorBox mylist → `torrents` + `files`.
 2. RuTracker Atom feed → `feed_entries` (observational; the Download action
    in the Feed tab is what actually fetches anything).
-3. Torrents with no rule → LLM extraction (`src/llm/opencodeZen.ts`) →
+3. Torrents with no rule → LLM extraction (`src/llm/deepseek.ts`) →
    `proposeRule` → either committed or parked in the Queue for a human.
 4. Queued provider-mismatch rules re-checked and promoted if TMDB caught up.
 5. `rebuildAllMappings()` reconciles every rule's `mappings`.

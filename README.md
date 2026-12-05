@@ -363,7 +363,7 @@ than failing silently (`src/http/routes/admin/index.ts`).
 
 ### Russian-only auto-match
 
-The LLM auto-proposal step (OpenCode Zen) that turns a newly-ingested
+The LLM auto-proposal step (DeepSeek) that turns a newly-ingested
 torrent into a Library title now only auto-creates a title when TMDB's
 `original_language` for the best match is `"ru"` — this is a Russian-tracker
 addon, and without this gate a confidently-extracted English show/movie on

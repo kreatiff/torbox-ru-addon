@@ -215,6 +215,8 @@ const TITLE_UPDATE_COLUMNS: Record<string, string> = {
   nameEn: 'name_en',
   year: 'year',
   posterUrl: 'poster_url',
+  aliases: 'aliases',
+  kinopoiskPosterUrl: 'kinopoisk_poster_url',
 };
 
 /**
@@ -225,7 +227,7 @@ const TITLE_UPDATE_COLUMNS: Record<string, string> = {
  * id being set) surface as the raw pg error; callers use db/errors.ts'
  * toConflictError to turn that into a clean 409.
  */
-export type TitlePatch = { [K in keyof Omit<Title, 'id' | 'aliases'>]?: Title[K] | undefined };
+export type TitlePatch = { [K in keyof Omit<Title, 'id'>]?: Title[K] | undefined };
 
 export async function updateTitle(id: string, patch: TitlePatch): Promise<Title | null> {
   const entries = Object.entries(patch).filter(
@@ -277,7 +279,9 @@ export async function setKinopoiskMetadata(
     `update titles
      set kinopoisk_id = $2,
          kinopoisk_description = $3,
-         kinopoisk_poster_url = $4,
+         -- coalesce: this backfill runs once, at the first meta request, and a
+         -- poster a human already set in the Library editor must survive it.
+         kinopoisk_poster_url = coalesce(kinopoisk_poster_url, $4),
          kinopoisk_genres = $5,
          kinopoisk_cast = $6,
          kinopoisk_checked_at = now()

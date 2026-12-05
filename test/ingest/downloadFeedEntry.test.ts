@@ -6,9 +6,9 @@ import { downloadFeedEntry } from '../../src/ingest/downloadFeedEntry.js';
 import { upsertFiles } from '../../src/db/repositories/filesRepo.js';
 import { rebuildAllMappings } from '../../src/ingest/materialize.js';
 import { runIngest } from '../../src/ingest/pipeline.js';
-import { extractEpisodes } from '../../src/llm/opencodeZen.js';
+import { extractEpisodes } from '../../src/llm/deepseek.js';
 
-vi.mock('../../src/llm/opencodeZen.js', () => ({
+vi.mock('../../src/llm/deepseek.js', () => ({
   extractEpisodes: vi.fn(),
 }));
 

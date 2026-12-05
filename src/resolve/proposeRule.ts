@@ -1,6 +1,6 @@
 import type { QueueReason, RuleException, RuleProposal } from './types.js';
 import { MEDIUM_SCORE_THRESHOLD, type TitleMatch } from './confidence.js';
-import type { LlmExtraction } from '../llm/opencodeZen.js';
+import type { LlmExtraction } from '../llm/deepseek.js';
 
 export interface TorrentInput {
   hash: string;

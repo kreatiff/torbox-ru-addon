@@ -6,11 +6,11 @@ import { hasTestDb, truncateAll } from '../db/testDb.js';
 import { pool } from '../../src/db/pool.js';
 import { config } from '../../src/config.js';
 import { runIngest } from '../../src/ingest/pipeline.js';
-import { extractEpisodes } from '../../src/llm/opencodeZen.js';
+import { extractEpisodes } from '../../src/llm/deepseek.js';
 import { notifyDiscordEpisodesProcessed } from '../../src/notify/discord.js';
 import type * as DiscordModule from '../../src/notify/discord.js';
 
-vi.mock('../../src/llm/opencodeZen.js', () => ({
+vi.mock('../../src/llm/deepseek.js', () => ({
   extractEpisodes: vi.fn(),
 }));
 
@@ -88,7 +88,7 @@ function stubTorboxApi(opts: {
 describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
   beforeEach(async () => {
     await truncateAll();
-    // Default: no LLM extraction (as if OPENCODE_ZEN_API_KEY were unset) --
+    // Default: no LLM extraction (as if DEEPSEEK_API_KEY were unset) --
     // unruled torrents simply queue for manual review unless a test opts in
     // with its own mockImplementation/mockResolvedValueOnce below.
     vi.mocked(extractEpisodes).mockReset().mockResolvedValue(null);

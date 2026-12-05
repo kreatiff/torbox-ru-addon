@@ -10,7 +10,7 @@ import { runIngestDeduped } from './pipeline.js';
  * cron-expression library: "every N minutes, starting now" is all this
  * needs, and the project already prefers a small hand-rolled implementation
  * over a new dependency where the built-in primitive is enough (see the
- * OpenCode Zen client for the same reasoning).
+ * DeepSeek client for the same reasoning).
  *
  * A run that's still in flight when the next tick fires is left to finish
  * on its own; ticks don't overlap into a second concurrent runIngest()

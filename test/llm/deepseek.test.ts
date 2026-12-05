@@ -1,14 +1,14 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { extractEpisodes } from '../../src/llm/opencodeZen.js';
+import { extractEpisodes } from '../../src/llm/deepseek.js';
 import { config } from '../../src/config.js';
 
-describe('OpenCode Zen client', () => {
+describe('DeepSeek client', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
   function mockKey(): void {
-    vi.spyOn(config, 'opencodeZenApiKey', 'get').mockReturnValue('mock-zen-key');
+    vi.spyOn(config, 'deepseekApiKey', 'get').mockReturnValue('mock-deepseek-key');
   }
 
   function jsonResponse(content: string): Response {
@@ -19,7 +19,7 @@ describe('OpenCode Zen client', () => {
   }
 
   it('returns null and does not call fetch when no API key is configured', async () => {
-    vi.spyOn(config, 'opencodeZenApiKey', 'get').mockReturnValue(undefined);
+    vi.spyOn(config, 'deepseekApiKey', 'get').mockReturnValue(undefined);
     const fetchSpy = vi.fn();
     global.fetch = fetchSpy;
 
@@ -51,12 +51,39 @@ describe('OpenCode Zen client', () => {
     expect(result).toEqual(extraction);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('https://opencode.ai/zen/v1/chat/completions');
-    expect(init.headers).toEqual(expect.objectContaining({ Authorization: 'Bearer mock-zen-key' }));
+    expect(url).toBe('https://api.deepseek.com/chat/completions');
+    expect(init.headers).toEqual(
+      expect.objectContaining({ Authorization: 'Bearer mock-deepseek-key' }),
+    );
     const body = JSON.parse(init.body as string);
-    expect(body.model).toBe(config.opencodeZenModel);
+    expect(body.model).toBe(config.deepseekModel);
+    expect(body.response_format).toEqual({ type: 'json_object' });
     expect(body.messages[1].content).toContain('rutor.info_Большой куш');
     expect(body.messages[1].content).toContain('fileId 1');
+  });
+
+  it('retries once when JSON mode hands back blank content, then succeeds', async () => {
+    mockKey();
+    const extraction = {
+      title: 'Show',
+      titleEn: null,
+      year: null,
+      season: 1,
+      files: [{ fileId: 1, episode: 1 }],
+      confident: true,
+      reasoning: 'ok',
+    };
+    // DeepSeek documents that invalid JSON in JSON mode can come back as
+    // whitespace-only content.
+    const fetchSpy = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse('   '))
+      .mockResolvedValueOnce(jsonResponse(JSON.stringify(extraction)));
+    global.fetch = fetchSpy;
+
+    const result = await extractEpisodes('Show', [{ fileId: 1, path: '01.mkv' }]);
+    expect(result).toEqual(extraction);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it('strips markdown code fences before parsing', async () => {

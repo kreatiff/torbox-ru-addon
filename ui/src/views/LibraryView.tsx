@@ -8,6 +8,7 @@ interface LibraryViewProps {
   library: LibraryItem[];
   isLoading: boolean;
   onEditRule: (torrentHash: string, ruleId: string) => void;
+  onRemapRule: (torrentHash: string, ruleId: string, label: string) => void;
   onAddTitle: () => void;
   onEditTitle: (title: TitleRecord) => void;
 }
@@ -15,6 +16,7 @@ export function LibraryView({
   library,
   isLoading,
   onEditRule,
+  onRemapRule,
   onAddTitle,
   onEditTitle,
 }: LibraryViewProps) {
@@ -121,7 +123,7 @@ export function LibraryView({
                   <button
                     className="icon-btn icon-btn-neutral"
                     style={{ alignSelf: 'flex-start' }}
-                    title="Edit name/year/poster and provider ids"
+                    title="Edit name, year, posters, aliases and provider ids"
                     onClick={() =>
                       onEditTitle({
                         id: show.id,
@@ -129,6 +131,8 @@ export function LibraryView({
                         nameEn: show.nameEn,
                         year: show.year,
                         posterUrl: show.posterUrl,
+                        kinopoiskPosterUrl: show.kinopoiskPosterUrl,
+                        aliases: show.aliases,
                         imdbId: show.imdbId,
                         tmdbId: show.tmdbId,
                         tvdbId: show.tvdbId,
@@ -193,28 +197,55 @@ export function LibraryView({
                             {season.rules.map((rule) => (
                               <div
                                 key={rule.id}
-                                style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: '8px',
+                                  flexWrap: 'wrap',
+                                }}
                               >
                                 <span
                                   className="mono"
-                                  style={{ fontSize: '11px', color: 'var(--text-dim)' }}
+                                  title={rule.torrentName ?? rule.torrentHash}
+                                  style={{
+                                    fontSize: '11px',
+                                    color: 'var(--text-dim)',
+                                    minWidth: 0,
+                                    maxWidth: '100%',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
                                 >
                                   {rule.torrentHash.substring(0, 8)}
+                                  {rule.torrentName ? ` ${rule.torrentName}` : ''}
                                 </span>
                                 <span className="badge neutral" style={{ fontSize: '10px' }}>
                                   {rule.numbering}
                                 </span>
-                                <button
-                                  className="btn btn-secondary"
-                                  style={{
-                                    marginLeft: 'auto',
-                                    padding: '2px 8px',
-                                    fontSize: '11px',
-                                  }}
-                                  onClick={() => onEditRule(rule.torrentHash, rule.id)}
-                                >
-                                  Edit
-                                </button>
+                                <span style={{ marginLeft: 'auto', display: 'flex', gap: '6px' }}>
+                                  <button
+                                    className="btn btn-secondary"
+                                    style={{ padding: '2px 8px', fontSize: '11px' }}
+                                    title="Fix which season/episode individual files play as"
+                                    onClick={() =>
+                                      onRemapRule(
+                                        rule.torrentHash,
+                                        rule.id,
+                                        `${show.nameRu} S${season.seasonNumber}`,
+                                      )
+                                    }
+                                  >
+                                    Remap files
+                                  </button>
+                                  <button
+                                    className="btn btn-secondary"
+                                    style={{ padding: '2px 8px', fontSize: '11px' }}
+                                    onClick={() => onEditRule(rule.torrentHash, rule.id)}
+                                  >
+                                    Edit
+                                  </button>
+                                </span>
                               </div>
                             ))}
                           </div>

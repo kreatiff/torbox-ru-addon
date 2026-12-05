@@ -34,6 +34,9 @@ export interface ExistingRule {
   startEpisode: number;
   absoluteOffset: number | null;
   exceptions: Record<string, RuleException>;
+  // The name the server expands a 'parsed' rule with -- the Remap dialog's
+  // preview must use the same one to match what actually gets materialised.
+  torrentName: string | null;
   title: {
     id: string;
     tmdbId: number | null;
@@ -166,6 +169,7 @@ export interface LibraryRule {
   torrentHash: string;
   numbering: string;
   source: string;
+  torrentName: string | null;
 }
 
 export interface LibrarySeason {
@@ -182,6 +186,8 @@ export interface LibraryItem {
   nameEn: string | null;
   year: number | null;
   posterUrl: string | null;
+  kinopoiskPosterUrl: string | null;
+  aliases: string[];
   imdbId: string | null;
   tmdbId: number | null;
   tvdbId: number | null;
@@ -212,6 +218,9 @@ export interface TitleFormBody {
   tmdbId?: number | null;
   imdbId?: string | null;
   tvdbId?: number | null;
+  // Edit-only (PATCH /api/titles/:id); POST /api/titles ignores both.
+  aliases?: string[];
+  kinopoiskPosterUrl?: string | null;
 }
 
 export interface TitleRecord {
@@ -220,9 +229,18 @@ export interface TitleRecord {
   nameEn: string | null;
   year: number | null;
   posterUrl: string | null;
+  kinopoiskPosterUrl: string | null;
+  aliases: string[];
   imdbId: string | null;
   tmdbId: number | null;
   tvdbId: number | null;
+}
+
+// PUT /api/rules/:id/exceptions
+export interface SaveExceptionsResponse {
+  success: boolean;
+  warning?: string;
+  error?: string;
 }
 
 export interface TitleMutationResponse {

@@ -44,7 +44,7 @@ import { rebuildAllMappings, rebuildMappingsForRule } from './materialize.js';
 import { isVideoFile } from './isVideoFile.js';
 import type { TitleMatch } from '../resolve/confidence.js';
 import { fetchExternalIds, searchTitles, type TmdbSearchResult } from '../metadata/tmdb.js';
-import { extractEpisodes, type LlmExtraction } from '../llm/opencodeZen.js';
+import { extractEpisodes, type LlmExtraction } from '../llm/deepseek.js';
 import { fetchFeed, matchEntries } from '../rutracker/index.js';
 
 export interface IngestSummary {
@@ -526,7 +526,7 @@ export async function runIngest(): Promise<IngestSummary> {
 
   // Milestone 5 (now LLM-based, see docs/decisions.md): propose rules for
   // active torrents that still have no rule. Throttled at
-  // OPENCODE_ZEN_REQUEST_DELAY_MS, same pattern as the TorBox per-file
+  // DEEPSEEK_REQUEST_DELAY_MS, same pattern as the TorBox per-file
   // fetch above -- free-tier LLM rate limits are a real near-term risk.
   const unruled = await listActiveUnruledTorrents();
   let proposalsCreated = 0;
@@ -611,7 +611,7 @@ export async function runIngest(): Promise<IngestSummary> {
         logger.warn({ err, hash: torrent.hash }, 'failed to persist auto-proposed rule');
       }
     },
-    config.opencodeZenRequestDelayMs,
+    config.deepseekRequestDelayMs,
   );
   if (proposalsCreated > 0) {
     logger.info(

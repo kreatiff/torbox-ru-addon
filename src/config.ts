@@ -26,9 +26,9 @@ const envSchema = z.object({
   // ingest-time auto-proposals; the cascade itself stays available as a
   // manual Labeller option). Optional: without a key, unruled torrents are
   // simply left for manual review, same as a failed title match today.
-  OPENCODE_ZEN_API_KEY: z.string().optional(),
-  OPENCODE_ZEN_MODEL: z.string().default('deepseek-v4-flash-free'),
-  OPENCODE_ZEN_REQUEST_DELAY_MS: z.coerce.number().int().nonnegative().default(1000),
+  DEEPSEEK_API_KEY: z.string().optional(),
+  DEEPSEEK_MODEL: z.string().default('deepseek-flash'),
+  DEEPSEEK_REQUEST_DELAY_MS: z.coerce.number().int().nonnegative().default(1000),
   // --- Admin UI authentication (Google OAuth) --------------------------------
   // Replaces HTTP Basic Auth. The app runs a standard OAuth 2.0 authorization
   // code flow with Google; only emails in ALLOWED_EMAILS may obtain a session.
@@ -106,9 +106,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       .filter((ext) => ext.length > 0),
     tmdbApiKey: parsed.data.TMDB_API_KEY,
     kinopoiskApiKey: parsed.data.KINOPOISK_API_KEY,
-    opencodeZenApiKey: parsed.data.OPENCODE_ZEN_API_KEY,
-    opencodeZenModel: parsed.data.OPENCODE_ZEN_MODEL,
-    opencodeZenRequestDelayMs: parsed.data.OPENCODE_ZEN_REQUEST_DELAY_MS,
+    deepseekApiKey: parsed.data.DEEPSEEK_API_KEY,
+    deepseekModel: parsed.data.DEEPSEEK_MODEL,
+    deepseekRequestDelayMs: parsed.data.DEEPSEEK_REQUEST_DELAY_MS,
     googleClientId: parsed.data.GOOGLE_CLIENT_ID,
     googleClientSecret: parsed.data.GOOGLE_CLIENT_SECRET,
     sessionSecret: parsed.data.SESSION_SECRET,

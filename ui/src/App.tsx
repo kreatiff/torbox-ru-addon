@@ -46,6 +46,7 @@ import { LibraryView } from './views/LibraryView.js';
 import { HealthView } from './views/HealthView.js';
 import { FeedView } from './views/FeedView.js';
 import { TitleFormModal } from './views/TitleFormModal.js';
+import { RemapFilesModal } from './views/RemapFilesModal.js';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -253,6 +254,14 @@ function AdminApp() {
   const [titleModal, setTitleModal] = useState<
     { mode: 'add' } | { mode: 'edit'; title: TitleRecord } | null
   >(null);
+
+  // Library "Remap files" dialog: per-file season/episode overrides for one
+  // rule, saved through PUT /api/rules/:id/exceptions.
+  const [remapTarget, setRemapTarget] = useState<{
+    hash: string;
+    ruleId: string;
+    label: string;
+  } | null>(null);
 
   const createTitle = useMutation({
     mutationFn: (body: TitleFormBody) =>
@@ -593,6 +602,7 @@ function AdminApp() {
               setReturnTab('library');
               setActiveTab('labeller');
             }}
+            onRemapRule={(hash, ruleId, label) => setRemapTarget({ hash, ruleId, label })}
             onAddTitle={() => setTitleModal({ mode: 'add' })}
             onEditTitle={(title) => setTitleModal({ mode: 'edit', title })}
           />
@@ -742,6 +752,23 @@ function AdminApp() {
             } else {
               updateTitleMutation.mutate({ id: titleModal.title.id, body });
             }
+          }}
+        />
+      )}
+
+      {/* Remap files modal (Library view) */}
+      {remapTarget && (
+        <RemapFilesModal
+          torrentHash={remapTarget.hash}
+          ruleId={remapTarget.ruleId}
+          label={remapTarget.label}
+          onClose={() => setRemapTarget(null)}
+          onSaved={(warning) => {
+            setRemapTarget(null);
+            // 207: overrides saved, mapping rebuild failed -- the next
+            // ingest reconciles it, but say so rather than look like success.
+            if (warning) showToast(warning, 'error');
+            else showToast('Remap saved.');
           }}
         />
       )}

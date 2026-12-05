@@ -30,7 +30,7 @@ import { parseFeedEntrySeasonEpisode } from '../../../rutracker/index.js';
 import { naturalCompare } from '../../../extract/naturalSort.js';
 import { MEDIUM_SCORE_THRESHOLD } from '../../../resolve/confidence.js';
 import { proposeRule } from '../../../resolve/proposeRule.js';
-import { extractEpisodes } from '../../../llm/opencodeZen.js';
+import { extractEpisodes } from '../../../llm/deepseek.js';
 import { findNonRussianTitles, deleteTitleWithRules } from '../../../library/nonRussianAudit.js';
 
 const activityQuerySchema = z.object({
@@ -77,6 +77,18 @@ const saveRuleBodySchema = z.object({
   torrentName: z.string().optional(),
 });
 
+// Body for PUT /rules/:id/exceptions. Season 0 is allowed (Stremio/TMDB
+// "Specials"); episodes are 1-based.
+const exceptionsBodySchema = z.object({
+  exceptions: z.record(
+    z.string().regex(/^\d+$/, 'exception keys must be file ids'),
+    z.union([
+      z.literal('ignore'),
+      z.object({ season: z.number().int().min(0), episode: z.number().int().min(1) }),
+    ]),
+  ),
+});
+
 // Body for POST /titles and PATCH /titles/:id -- manual Library entry, kept
 // separate from saveRuleBodySchema's nested `title` since it stands alone
 // (no torrent/rule attached) and every field but nameRu is independently
@@ -91,8 +103,17 @@ const createTitleBodySchema = z.object({
   tvdbId: z.number().int().optional().nullable(),
 });
 
+// Alternative names the feed matcher and torrent-name resolver also accept for
+// this show (findTitleByCleanedName / matchEntries read `aliases`). Trimmed,
+// blank-dropped and de-duplicated here rather than trusted from the client.
+function normaliseAliases(aliases: string[]): string[] {
+  return [...new Set(aliases.map((a) => a.trim()).filter((a) => a.length > 0))];
+}
+
 const updateTitleBodySchema = z.object({
   nameRu: z.string().min(1).optional(),
+  aliases: z.array(z.string()).optional(),
+  kinopoiskPosterUrl: z.string().optional().nullable(),
   nameEn: z.string().optional().nullable(),
   year: z.number().int().optional().nullable(),
   posterUrl: z.string().optional().nullable(),
@@ -238,6 +259,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     // fresh rules for not-yet-mapped torrents from the Queue.
     const rulesResult = await pool.query(
       `select r.id, r.season, r.numbering, r.sort, r.start_episode, r.absolute_offset, r.exceptions,
+              r.torrent_name,
               t.id as title_id, t.tmdb_id, t.imdb_id, t.tvdb_id, t.name_ru, t.name_en, t.year, t.poster_url
        from rules r
        join titles t on t.id = r.title_id
@@ -253,6 +275,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
       startEpisode: row.start_episode,
       absoluteOffset: row.absolute_offset,
       exceptions: row.exceptions,
+      torrentName: row.torrent_name ?? null,
       title: {
         id: row.title_id,
         tmdbId: row.tmdb_id,
@@ -330,7 +353,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(502).send({ error: 'LLM extraction failed -- see server logs' });
     }
     if (!llm) {
-      return reply.code(400).send({ error: 'OPENCODE_ZEN_API_KEY is not configured' });
+      return reply.code(400).send({ error: 'DEEPSEEK_API_KEY is not configured' });
     }
 
     const resolution = await resolveTitleMatch(llm);
@@ -467,7 +490,14 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     try {
-      const title = await updateTitle(id, body);
+      const title = await updateTitle(id, {
+        ...body,
+        aliases: body.aliases === undefined ? undefined : normaliseAliases(body.aliases),
+        kinopoiskPosterUrl:
+          body.kinopoiskPosterUrl === undefined
+            ? undefined
+            : body.kinopoiskPosterUrl?.trim() || null,
+      });
       return { success: true, title };
     } catch (err) {
       const conflict = toConflictError(err);
@@ -657,6 +687,77 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     return { success: true, rule };
   });
 
+  // PUT /api/rules/:id/exceptions - Replace one rule's per-file overrides,
+  // i.e. "this file is really S03E08", "this one is episode 2 of season 4",
+  // "ignore this one". The Library's Remap dialog sends the full desired map
+  // (not a delta), computed from the exceptions it loaded, so a concurrent
+  // edit in another tab is last-write-wins on the whole map rather than a
+  // silent merge. Only `exceptions` changes: numbering/sort/start/offset stay
+  // exactly as they were, which is the point -- the files not listed here keep
+  // following the rule, and (per expandRule) an overridden file doesn't take
+  // a position slot, so remapping one file never shifts the others.
+  //
+  // A human edit takes the rule out of the Queue and makes it authoritative,
+  // same as POST /rules: source 'manual', confidence 1, queue_reason cleared.
+  // Without that, remapping a still-queued (inert) auto rule would save
+  // successfully and change nothing visible.
+  app.put('/rules/:id/exceptions', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = exceptionsBodySchema.parse(request.body);
+
+    const rule = await getRuleById(id);
+    if (!rule) {
+      return reply.code(404).send({ success: false, error: 'Rule not found' });
+    }
+
+    // Every override must name a video file of *this rule's* torrent. An id
+    // from another torrent would otherwise materialise a mapping to a file
+    // this rule has no business owning (expandRule only looks exceptions up
+    // for the files it's given, so it would be silently inert -- better to
+    // refuse than to store something that does nothing).
+    const files = await listVideoFilesForTorrent(rule.torrentHash);
+    const validIds = new Set(files.map((f) => String(f.id)));
+    const unknown = Object.keys(body.exceptions).filter((fileId) => !validIds.has(fileId));
+    if (unknown.length > 0) {
+      return reply.code(400).send({
+        success: false,
+        error: `Not video files of this rule's torrent: ${unknown.join(', ')}`,
+      });
+    }
+
+    const saved = await upsertRule({
+      torrentHash: rule.torrentHash,
+      titleId: rule.titleId,
+      season: rule.season,
+      numbering: rule.numbering,
+      sort: rule.sort,
+      startEpisode: rule.startEpisode,
+      absoluteOffset: rule.absoluteOffset,
+      exceptions: body.exceptions,
+      confidence: 1.0,
+      source: 'manual',
+      proposalReason: rule.proposalReason,
+      queueReason: null,
+      torrentName: rule.torrentName,
+    });
+
+    // Same partial-failure contract as POST /rules: the rule is committed, and
+    // the next ingest's rebuildAllMappings() will reconcile it even if this
+    // immediate rebuild fails.
+    try {
+      await rebuildMappingsForRule(saved.id);
+    } catch (err) {
+      app.log.error({ err, ruleId: saved.id }, 'Failed to rebuild mappings after remap');
+      return reply.code(207).send({
+        success: true,
+        rule: saved,
+        warning: 'Overrides saved, but rebuilding the mappings failed -- check server logs.',
+      });
+    }
+
+    return { success: true, rule: saved };
+  });
+
   // GET /api/library - Grouped titles + seasons + episode coverage grid
   app.get('/library', async (_request, _reply) => {
     const titles = await listTitlesWithSeasons();
@@ -698,6 +799,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
                 torrentHash: r.torrent_hash,
                 numbering: r.numbering,
                 source: r.source,
+                torrentName: r.torrent_name ?? null,
               })),
             };
           }),
@@ -709,6 +811,8 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
           nameEn: t.nameEn,
           year: t.year,
           posterUrl: t.posterUrl,
+          kinopoiskPosterUrl: t.kinopoiskPosterUrl,
+          aliases: t.aliases,
           imdbId: t.imdbId,
           tmdbId: t.tmdbId,
           tvdbId: t.tvdbId,

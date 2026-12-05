@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { proposeRule } from '../../src/resolve/proposeRule.js';
 import type { TitleMatch } from '../../src/resolve/confidence.js';
-import type { LlmExtraction } from '../../src/llm/opencodeZen.js';
+import type { LlmExtraction } from '../../src/llm/deepseek.js';
 import { stavkaNaLyubov } from '../fixtures/index.js';
 
 function at<T>(arr: T[], index: number): T {

@@ -8,7 +8,7 @@ import {
   fetchSeasonDetails,
   resolveTitleIds,
 } from '../../src/metadata/tmdb.js';
-import { extractEpisodes } from '../../src/llm/opencodeZen.js';
+import { extractEpisodes } from '../../src/llm/deepseek.js';
 import { hasTestDb, truncateAll } from '../db/testDb.js';
 import { pool } from '../../src/db/pool.js';
 import { runIngestDeduped } from '../../src/ingest/pipeline.js';
@@ -21,7 +21,7 @@ vi.mock('../../src/metadata/tmdb.js', () => ({
   resolveTitleIds: vi.fn(),
 }));
 
-vi.mock('../../src/llm/opencodeZen.js', () => ({
+vi.mock('../../src/llm/deepseek.js', () => ({
   extractEpisodes: vi.fn(),
 }));
 
@@ -247,6 +247,9 @@ describe.skipIf(!hasTestDb)('GET /api/torrents/:hash (real Postgres)', () => {
         startEpisode: 1,
         absoluteOffset: null,
         exceptions: {},
+        // The Library's Remap dialog needs this to preview a 'parsed' rule
+        // with the same name the server expands it with.
+        torrentName: null,
         title: {
           id: titleId,
           tmdbId: 42,
@@ -767,7 +770,13 @@ describe.skipIf(!hasTestDb)('GET /api/library (real Postgres)', () => {
     expect(body[0].seasons[0].mappedEpisodesCount).toBe(1);
     expect(body[0].seasons[0].episodes).toEqual([{ episode: 1, count: 1, files: ['01.mp4'] }]);
     expect(body[0].seasons[0].rules).toEqual([
-      { id: rule.rows[0].id, torrentHash: 'h1', numbering: 'sequential', source: 'manual' },
+      {
+        id: rule.rows[0].id,
+        torrentHash: 'h1',
+        numbering: 'sequential',
+        source: 'manual',
+        torrentName: null,
+      },
     ]);
     await app.close();
   });
@@ -1001,6 +1010,226 @@ describe.skipIf(!hasTestDb)('PATCH /api/titles/:id (real Postgres)', () => {
       payload: { imdbId: 'tt1111111' },
     });
     expect(response.statusCode).toBe(409);
+    await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('PUT /api/rules/:id/exceptions (real Postgres)', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function seedRule(opts: { source?: string; confidence?: number; queueReason?: string }) {
+    const title = await pool.query(`insert into titles (name_ru) values ('Show') returning id`);
+    const titleId = title.rows[0].id as string;
+    await pool.query(
+      `insert into torrents (hash, torbox_id, raw_name_at_ingest, last_seen)
+       values ('h1', 1001, 'Show S03', now())`,
+    );
+    const rule = await pool.query(
+      `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, confidence, source, queue_reason)
+       values ('h1', $1, 3, 'sequential', 'natural', 1, $2, $3, $4) returning id`,
+      [titleId, opts.confidence ?? 1.0, opts.source ?? 'auto', opts.queueReason ?? null],
+    );
+    const fileIds: number[] = [];
+    for (const [i, name] of ['a.mp4', 'b.mp4', 'c.mp4'].entries()) {
+      const f = await pool.query(
+        `insert into files (torrent_hash, torbox_file_id, raw_path, size, is_video)
+         values ('h1', $1, $2, 100, true) returning id`,
+        [i + 1, name],
+      );
+      fileIds.push(Number(f.rows[0].id));
+    }
+    return { ruleId: rule.rows[0].id as string, titleId, fileIds };
+  }
+
+  async function put(app: FastifyInstance, ruleId: string, payload: unknown) {
+    return app.inject({
+      method: 'PUT',
+      url: `/api/rules/${ruleId}/exceptions`,
+      headers: { cookie: makeSessionCookie(app), 'content-type': 'application/json' },
+      payload: payload as object,
+    });
+  }
+
+  async function mappingsOf(ruleId: string) {
+    const result = await pool.query(
+      `select f.raw_path, m.season, m.episode from mappings m join files f on f.id = m.file_id
+       where m.rule_id = $1 order by f.raw_path`,
+      [ruleId],
+    );
+    return result.rows;
+  }
+
+  it('remaps one file (incl. into another season) and ignores another without shifting the rest', async () => {
+    const { ruleId, fileIds } = await seedRule({});
+    const [, b, c] = fileIds as [number, number, number];
+    const app = await build();
+
+    const response = await put(app, ruleId, {
+      exceptions: { [String(b)]: 'ignore', [String(c)]: { season: 4, episode: 2 } },
+    });
+    expect(response.statusCode).toBe(200);
+
+    // a is the only file still following the rule, so it takes slot 1: the
+    // ignored and overridden files hold no position.
+    expect(await mappingsOf(ruleId)).toEqual([
+      { raw_path: 'a.mp4', season: 3, episode: 1 },
+      { raw_path: 'c.mp4', season: 4, episode: 2 },
+    ]);
+    await app.close();
+  });
+
+  it('leaves the rule parameters alone, and commits a still-queued rule as manual', async () => {
+    const { ruleId } = await seedRule({
+      source: 'auto',
+      confidence: 0.44,
+      queueReason: 'llm_not_confident',
+    });
+    const app = await build();
+    const response = await put(app, ruleId, { exceptions: {} });
+    expect(response.statusCode).toBe(200);
+
+    const row = await pool.query(
+      `select numbering, sort, start_episode, season, source, confidence, queue_reason from rules where id = $1`,
+      [ruleId],
+    );
+    expect(row.rows[0]).toEqual({
+      numbering: 'sequential',
+      sort: 'natural',
+      start_episode: 1,
+      season: 3,
+      source: 'manual',
+      confidence: 1,
+      queue_reason: null,
+    });
+    // It was inert while queued; the human edit makes it produce mappings.
+    expect(await mappingsOf(ruleId)).toHaveLength(3);
+    await app.close();
+  });
+
+  it('survives the next full reconciliation (mappings are rebuilt from the rule)', async () => {
+    const { ruleId, fileIds } = await seedRule({});
+    const app = await build();
+    await put(app, ruleId, { exceptions: { [String(fileIds[2])]: { season: 3, episode: 9 } } });
+
+    const { rebuildAllMappings } = await import('../../src/ingest/materialize.js');
+    await rebuildAllMappings();
+
+    expect(await mappingsOf(ruleId)).toEqual([
+      { raw_path: 'a.mp4', season: 3, episode: 1 },
+      { raw_path: 'b.mp4', season: 3, episode: 2 },
+      { raw_path: 'c.mp4', season: 3, episode: 9 },
+    ]);
+    await app.close();
+  });
+
+  it('replaces the whole map, so clearing an override returns the file to the rule', async () => {
+    const { ruleId, fileIds } = await seedRule({});
+    const app = await build();
+    await put(app, ruleId, { exceptions: { [String(fileIds[2])]: 'ignore' } });
+    await put(app, ruleId, { exceptions: {} });
+    expect(await mappingsOf(ruleId)).toHaveLength(3);
+    await app.close();
+  });
+
+  it('400s for a file id that is not a video file of the rule torrent, and changes nothing', async () => {
+    const { ruleId } = await seedRule({});
+    const app = await build();
+    const response = await put(app, ruleId, {
+      exceptions: { '999999': { season: 1, episode: 1 } },
+    });
+    expect(response.statusCode).toBe(400);
+    const row = await pool.query('select exceptions from rules where id = $1', [ruleId]);
+    expect(row.rows[0].exceptions).toEqual({});
+    await app.close();
+  });
+
+  it('rejects a malformed override and 404s for an unknown rule', async () => {
+    const { ruleId, fileIds } = await seedRule({});
+    const app = await build();
+    expect(
+      (await put(app, ruleId, { exceptions: { [String(fileIds[0])]: { season: 1, episode: 0 } } }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (await put(app, '00000000-0000-0000-0000-000000000000', { exceptions: {} })).statusCode,
+    ).toBe(404);
+    await app.close();
+  });
+
+  it('requires a session', async () => {
+    const app = await build();
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/rules/00000000-0000-0000-0000-000000000000/exceptions',
+      payload: { exceptions: {} },
+    });
+    expect(response.statusCode).toBe(401);
+    await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('PATCH /api/titles/:id aliases and Kinopoisk poster', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('saves aliases trimmed, de-duplicated and without blanks, plus a Kinopoisk poster', async () => {
+    const inserted = await pool.query(`insert into titles (name_ru) values ('Show') returning id`);
+    const titleId = inserted.rows[0].id as string;
+
+    const app = await build();
+    const response = await app.inject({
+      method: 'PATCH',
+      url: `/api/titles/${titleId}`,
+      headers: { cookie: makeSessionCookie(app), 'content-type': 'application/json' },
+      payload: {
+        aliases: ['  Ставка  ', 'Ставка', '', 'Love Bet'],
+        kinopoiskPosterUrl: ' https://example.com/p.jpg ',
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().title).toMatchObject({
+      aliases: ['Ставка', 'Love Bet'],
+      kinopoiskPosterUrl: 'https://example.com/p.jpg',
+    });
+
+    const library = await app.inject({
+      method: 'GET',
+      url: '/api/library',
+      headers: { cookie: makeSessionCookie(app) },
+    });
+    expect(library.json()[0]).toMatchObject({
+      aliases: ['Ставка', 'Love Bet'],
+      kinopoiskPosterUrl: 'https://example.com/p.jpg',
+    });
+    await app.close();
+  });
+
+  it('clears the Kinopoisk poster with null and leaves aliases alone when omitted', async () => {
+    const inserted = await pool.query(
+      `insert into titles (name_ru, aliases, kinopoisk_poster_url)
+       values ('Show', '{"Alias"}', 'https://example.com/p.jpg') returning id`,
+    );
+    const titleId = inserted.rows[0].id as string;
+
+    const app = await build();
+    const response = await app.inject({
+      method: 'PATCH',
+      url: `/api/titles/${titleId}`,
+      headers: { cookie: makeSessionCookie(app), 'content-type': 'application/json' },
+      payload: { kinopoiskPosterUrl: null },
+    });
+    expect(response.json().title).toMatchObject({ aliases: ['Alias'], kinopoiskPosterUrl: null });
     await app.close();
   });
 });
