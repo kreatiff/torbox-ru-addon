@@ -9,6 +9,13 @@
  * numerically, everything else compares lexically. Plain lexical sort turns
  * `1, 2, 10` into `1, 10, 2` and silently shifts every later episode by one --
  * this is the fix (spec §3.7).
+ *
+ * Text chunks compare case-insensitively. Releases routinely mix cases within
+ * one torrent ("S03E08.mp4" next to "s03e01.mp4"), and a code-point compare
+ * puts every uppercase name before every lowercase one, which silently
+ * shifted a whole season by one under `sequential` numbering. The raw
+ * case-sensitive compare is kept only as the final tie-break so two names
+ * differing only in case still order deterministically.
  */
 export function naturalCompare(a: string, b: string): number {
   const chunksA = a.match(/\d+|\D+/g) ?? [];
@@ -26,10 +33,13 @@ export function naturalCompare(a: string, b: string): number {
     if (bothNumeric) {
       const diff = Number(chunkA) - Number(chunkB);
       if (diff !== 0) return diff;
-    } else if (chunkA !== chunkB) {
-      return chunkA < chunkB ? -1 : 1;
+    } else {
+      const lowerA = chunkA.toLowerCase();
+      const lowerB = chunkB.toLowerCase();
+      if (lowerA !== lowerB) return lowerA < lowerB ? -1 : 1;
     }
   }
 
-  return chunksA.length - chunksB.length;
+  if (chunksA.length !== chunksB.length) return chunksA.length - chunksB.length;
+  return a < b ? -1 : a > b ? 1 : 0;
 }
