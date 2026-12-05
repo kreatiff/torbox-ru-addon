@@ -197,3 +197,12 @@ materialisation-tiers row and the `proposal_reason` column decision.
 | Episode-level metadata (titles, overviews, air dates) is out of scope | Only season/episode/file is stored per episode today; the one per-episode field served is the TMDB air date. Overriding more needs a new `episode_overrides` table and `meta` changes, which was offered and declined in favour of remap-only. | User request | Deliberately not built |
 | `aliases` and `kinopoiskPosterUrl` are editable on an existing title (edit mode only), aliases trimmed/blank-dropped/de-duplicated server-side | Aliases already feed `findTitleByCleanedName` and the feed matcher but had no UI. Add mode ignores both fields server-side, so the form does not offer them there. | User request | Built |
 | `setKinopoiskMetadata` now only fills `kinopoisk_poster_url` when it is empty (`coalesce`) | The Kinopoisk backfill runs once at the first `meta` request and previously overwrote the column, which would silently discard a poster set by hand in the editor. The other backfilled fields are unchanged. | User request | Built (`src/db/repositories/titlesRepo.ts`) |
+
+## Admin UI navigation uses real paths (react-router)
+
+The admin UI used to hold the active tab in `useState` and mirror it into `?tab=` with `replaceState`, so the browser's back/forward buttons never moved between views. It now uses `react-router-dom` with `BrowserRouter basename="/admin"`: `/admin/queue`, `/admin/library`, `/admin/health`, `/admin/feed` and `/admin/labeller/:hash` (plus `?rule=<id>` when editing an existing rule from the Library). Every tab change is a pushed history entry.
+
+- The Labeller's former `selectedTorrentHash`, `editingRuleId` and `returnTab` state is derived from the URL. Cancel/Save return to `/library` when `?rule=` is present and to `/queue` otherwise, so a deep-linked or refreshed Labeller still goes somewhere sensible.
+- Old `/admin/?tab=library` bookmarks redirect to `/admin/library`; unknown paths redirect to `/admin/queue`. `?tab=labeller` falls back to the Queue because it has no hash.
+- No server change was needed: the admin plugin's not-found handler already serves `index.html` for any unmatched `/admin/*` path, and the service worker's network-first shell handling covers those paths too.
+- The Labeller nav item returns to the last Labeller URL visited in this session (a ref), and still toasts if there is none.

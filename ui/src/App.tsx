@@ -1,4 +1,13 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import {
+  BrowserRouter,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useMatch,
+  useNavigate,
+} from 'react-router-dom';
 import {
   QueryClient,
   QueryClientProvider,
@@ -60,17 +69,21 @@ const queryClient = new QueryClient({
 type TabId = 'queue' | 'labeller' | 'library' | 'health' | 'feed';
 const VALID_TABS: TabId[] = ['queue', 'labeller', 'library', 'health', 'feed'];
 
-// Reads the initial tab from ?tab=... so a refresh/bookmark keeps you where
-// you were. 'labeller' is deliberately excluded here -- it depends on
-// selectedTorrentHash, which isn't itself URL-synced (deep-linking is a
-// separate, larger change), so a stale ?tab=labeller would land on an empty
-// "select a torrent" view. Falls back to 'queue' in that case.
-function getInitialTab(): TabId {
-  const param = new URLSearchParams(window.location.search).get('tab');
-  if (param && param !== 'labeller' && VALID_TABS.includes(param as TabId)) {
-    return param as TabId;
-  }
-  return 'queue';
+// Old bookmarks and links used /admin/?tab=library. Each view now has its own
+// path (/admin/library), so the root redirects there; 'labeller' is excluded
+// because it needs a torrent hash in the path and would otherwise land on a
+// view with nothing selected.
+function LegacyTabRedirect() {
+  const { search } = useLocation();
+  const param = new URLSearchParams(search).get('tab');
+  const target =
+    param && param !== 'labeller' && VALID_TABS.includes(param as TabId) ? param : 'queue';
+  return <Navigate to={`/${target}`} replace />;
+}
+
+function tabFromPath(pathname: string): TabId | null {
+  const first = pathname.split('/')[1];
+  return VALID_TABS.includes(first as TabId) ? (first as TabId) : null;
 }
 
 interface ToastMessage {
@@ -82,18 +95,37 @@ interface ToastMessage {
 function AdminApp() {
   const queryClient = useQueryClient();
   const { user, logout } = useAuth();
-  const [activeTab, setActiveTab] = useState<TabId>(getInitialTab);
-  useTapTooltips();
-
-  // Keeps the URL's ?tab= param in sync with the active tab (replaceState,
-  // not pushState, so tab switches don't spam browser history).
+  const navigate = useNavigate();
+  const location = useLocation();
+  // The URL is the single source of truth for where the user is, so the
+  // browser's back/forward buttons work and every view is linkable. Each tab
+  // change is a real history entry (push), not a replaceState of ?tab=.
+  const activeTab: TabId = tabFromPath(location.pathname) ?? 'queue';
+  const labellerMatch = useMatch('/labeller/:hash');
+  const selectedTorrentHash = labellerMatch?.params.hash ?? null;
+  // ?rule=<id> means the Labeller was opened to edit an existing rule from the
+  // Library; without it, it is a fresh rule from the Queue. That also decides
+  // where Cancel/Save return to, so no separate "return tab" state is needed.
+  const editingRuleId = new URLSearchParams(location.search).get('rule');
+  const returnTab: 'queue' | 'library' = editingRuleId ? 'library' : 'queue';
+  const goTab = (tab: Exclude<TabId, 'labeller'>) => navigate(`/${tab}`);
+  const openLabeller = (hash: string, ruleId?: string) =>
+    navigate(`/labeller/${hash}${ruleId ? `?rule=${encodeURIComponent(ruleId)}` : ''}`);
+  // Last labeller path visited, so the Labeller nav item can return to it.
+  const lastLabellerPath = useRef<string | null>(null);
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('tab') !== activeTab) {
-      params.set('tab', activeTab);
-      window.history.replaceState(null, '', `?${params.toString()}`);
+    if (activeTab === 'labeller') {
+      lastLabellerPath.current = location.pathname + location.search;
     }
-  }, [activeTab]);
+  }, [activeTab, location.pathname, location.search]);
+  const goLabeller = () => {
+    if (lastLabellerPath.current) {
+      navigate(lastLabellerPath.current);
+    } else {
+      showToast('Please select a torrent from the Queue first.', 'error');
+    }
+  };
+  useTapTooltips();
 
   // Lightweight toast notifications, replacing alert() for non-destructive
   // mutation results. Destructive actions still use window.confirm() before
@@ -110,15 +142,6 @@ function AdminApp() {
 
   // Navigation index for queue
   const [selectedQueueIdx, setSelectedQueueIdx] = useState<number>(0);
-
-  // Selected torrent for Labeller
-  const [selectedTorrentHash, setSelectedTorrentHash] = useState<string | null>(null);
-  // Set when the Labeller was opened to edit an already-mapped rule from the
-  // Library view, rather than to create a fresh one from the Queue.
-  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
-  // Where Cancel/Save should send the user back to -- Queue for a fresh
-  // rule, Library for an edit of an existing one.
-  const [returnTab, setReturnTab] = useState<'queue' | 'library'>('queue');
 
   // Queries
   const { data: queue = [], isLoading: isQueueLoading } = useQuery({
@@ -230,9 +253,7 @@ function AdminApp() {
       queryClient.invalidateQueries({ queryKey: ['queue'] });
       queryClient.invalidateQueries({ queryKey: ['library'] });
       queryClient.invalidateQueries({ queryKey: ['torrentDetails'] });
-      setSelectedTorrentHash(null);
-      setEditingRuleId(null);
-      setActiveTab(returnTab);
+      navigate(`/${returnTab}`);
       // The server responds 207 (still `res.ok`, so apiFetch treats it as
       // success) when the rule itself saved but rebuilding its mappings
       // failed -- e.g. two rules on one torrent whose file ranges overlap
@@ -380,8 +401,7 @@ function AdminApp() {
           e.preventDefault();
           const item = queue[selectedQueueIdx];
           if (item) {
-            setSelectedTorrentHash(item.hash);
-            setActiveTab('labeller');
+            navigate(`/labeller/${item.hash}`);
           }
           break;
         }
@@ -430,7 +450,7 @@ function AdminApp() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTab, queue, selectedQueueIdx, saveRule]);
+  }, [activeTab, queue, selectedQueueIdx, saveRule, navigate]);
 
   return (
     <div className="app-container">
@@ -449,7 +469,7 @@ function AdminApp() {
         <div className="sidebar-menu">
           <button
             className={`sidebar-item ${activeTab === 'queue' ? 'active' : ''}`}
-            onClick={() => setActiveTab('queue')}
+            onClick={() => goTab('queue')}
           >
             <List size={16} />
             Queue
@@ -461,34 +481,28 @@ function AdminApp() {
           </button>
           <button
             className={`sidebar-item ${activeTab === 'labeller' ? 'active' : ''}`}
-            onClick={() => {
-              if (selectedTorrentHash) {
-                setActiveTab('labeller');
-              } else {
-                showToast('Please select a torrent from the Queue first.', 'error');
-              }
-            }}
+            onClick={goLabeller}
           >
             <Tag size={16} />
             Labeller
           </button>
           <button
             className={`sidebar-item ${activeTab === 'library' ? 'active' : ''}`}
-            onClick={() => setActiveTab('library')}
+            onClick={() => goTab('library')}
           >
             <FolderOpen size={16} />
             Library
           </button>
           <button
             className={`sidebar-item ${activeTab === 'health' ? 'active' : ''}`}
-            onClick={() => setActiveTab('health')}
+            onClick={() => goTab('health')}
           >
             <Activity size={16} />
             Health Status
           </button>
           <button
             className={`sidebar-item ${activeTab === 'feed' ? 'active' : ''}`}
-            onClick={() => setActiveTab('feed')}
+            onClick={() => goTab('feed')}
           >
             <Rss size={16} />
             RuTracker Feed
@@ -559,82 +573,83 @@ function AdminApp() {
 
       {/* Main Content Area */}
       <div className="main-content">
-        {activeTab === 'queue' && (
-          <QueueView
-            queue={queue}
-            isLoading={isQueueLoading}
-            selectedIdx={selectedQueueIdx}
-            setSelectedIdx={setSelectedQueueIdx}
-            onSelect={(hash) => {
-              setSelectedTorrentHash(hash);
-              setEditingRuleId(null);
-              setReturnTab('queue');
-              setActiveTab('labeller');
-            }}
-            triggerIngest={triggerIngest}
-            lastIngestRun={health?.lastIngestRun ?? null}
+        <Routes>
+          <Route path="/" element={<LegacyTabRedirect />} />
+          <Route
+            path="/queue"
+            element={
+              <QueueView
+                queue={queue}
+                isLoading={isQueueLoading}
+                selectedIdx={selectedQueueIdx}
+                setSelectedIdx={setSelectedQueueIdx}
+                onSelect={(hash) => openLabeller(hash)}
+                triggerIngest={triggerIngest}
+                lastIngestRun={health?.lastIngestRun ?? null}
+              />
+            }
           />
-        )}
-
-        {activeTab === 'labeller' && (
-          <LabellerView
-            key={selectedTorrentHash}
-            hash={selectedTorrentHash}
-            details={torrentDetails}
-            isLoading={isDetailsLoading}
-            saveRule={saveRule}
-            initialRuleId={editingRuleId}
-            onCancel={() => {
-              setSelectedTorrentHash(null);
-              setEditingRuleId(null);
-              setActiveTab(returnTab);
-            }}
+          <Route
+            path="/labeller/:hash"
+            element={
+              <LabellerView
+                key={selectedTorrentHash}
+                hash={selectedTorrentHash}
+                details={torrentDetails}
+                isLoading={isDetailsLoading}
+                saveRule={saveRule}
+                initialRuleId={editingRuleId}
+                onCancel={() => navigate(`/${returnTab}`)}
+              />
+            }
           />
-        )}
-
-        {activeTab === 'library' && (
-          <LibraryView
-            library={library}
-            isLoading={isLibraryLoading}
-            onEditRule={(torrentHash, ruleId) => {
-              setSelectedTorrentHash(torrentHash);
-              setEditingRuleId(ruleId);
-              setReturnTab('library');
-              setActiveTab('labeller');
-            }}
-            onRemapRule={(hash, ruleId, label) => setRemapTarget({ hash, ruleId, label })}
-            onAddTitle={() => setTitleModal({ mode: 'add' })}
-            onEditTitle={(title) => setTitleModal({ mode: 'edit', title })}
+          <Route
+            path="/library"
+            element={
+              <LibraryView
+                library={library}
+                isLoading={isLibraryLoading}
+                onEditRule={(torrentHash, ruleId) => openLabeller(torrentHash, ruleId)}
+                onRemapRule={(hash, ruleId, label) => setRemapTarget({ hash, ruleId, label })}
+                onAddTitle={() => setTitleModal({ mode: 'add' })}
+                onEditTitle={(title) => setTitleModal({ mode: 'edit', title })}
+              />
+            }
           />
-        )}
-
-        {activeTab === 'health' && (
-          <HealthView
-            health={health}
-            isLoading={isHealthLoading}
-            triggerIngest={triggerIngest}
-            deleteTorrent={deleteTorrent}
-            purgeGoneTorrents={purgeGoneTorrents}
-            activity={activity}
-            isActivityLoading={isActivityLoading}
-            nonRussianAudit={nonRussianAudit}
-            isNonRussianAuditFetching={isNonRussianAuditFetching}
-            nonRussianAuditError={nonRussianAuditError}
-            scanNonRussianTitles={scanNonRussianTitles}
-            deleteNonRussianTitle={deleteNonRussianTitle}
+          <Route
+            path="/health"
+            element={
+              <HealthView
+                health={health}
+                isLoading={isHealthLoading}
+                triggerIngest={triggerIngest}
+                deleteTorrent={deleteTorrent}
+                purgeGoneTorrents={purgeGoneTorrents}
+                activity={activity}
+                isActivityLoading={isActivityLoading}
+                nonRussianAudit={nonRussianAudit}
+                isNonRussianAuditFetching={isNonRussianAuditFetching}
+                nonRussianAuditError={nonRussianAuditError}
+                scanNonRussianTitles={scanNonRussianTitles}
+                deleteNonRussianTitle={deleteNonRussianTitle}
+              />
+            }
           />
-        )}
-
-        {activeTab === 'feed' && (
-          <FeedView
-            feed={feed}
-            isLoading={isFeedLoading}
-            downloadFeedEntry={downloadFeedEntry}
-            matchFeedEntry={matchFeedEntry}
-            refreshFeed={refreshFeed}
-            library={library}
+          <Route
+            path="/feed"
+            element={
+              <FeedView
+                feed={feed}
+                isLoading={isFeedLoading}
+                downloadFeedEntry={downloadFeedEntry}
+                matchFeedEntry={matchFeedEntry}
+                refreshFeed={refreshFeed}
+                library={library}
+              />
+            }
           />
-        )}
+          <Route path="*" element={<Navigate to="/queue" replace />} />
+        </Routes>
       </div>
 
       {/* Bottom tab bar -- mobile-only equivalent of the sidebar menu. */}
@@ -642,7 +657,7 @@ function AdminApp() {
         <div className="bottom-nav-inner">
           <button
             className={`bottom-nav-item ${activeTab === 'queue' ? 'active' : ''}`}
-            onClick={() => setActiveTab('queue')}
+            onClick={() => goTab('queue')}
           >
             <List size={19} />
             Queue
@@ -650,34 +665,28 @@ function AdminApp() {
           </button>
           <button
             className={`bottom-nav-item ${activeTab === 'labeller' ? 'active' : ''}`}
-            onClick={() => {
-              if (selectedTorrentHash) {
-                setActiveTab('labeller');
-              } else {
-                showToast('Please select a torrent from the Queue first.', 'error');
-              }
-            }}
+            onClick={goLabeller}
           >
             <Tag size={19} />
             Labeller
           </button>
           <button
             className={`bottom-nav-item ${activeTab === 'library' ? 'active' : ''}`}
-            onClick={() => setActiveTab('library')}
+            onClick={() => goTab('library')}
           >
             <FolderOpen size={19} />
             Library
           </button>
           <button
             className={`bottom-nav-item ${activeTab === 'health' ? 'active' : ''}`}
-            onClick={() => setActiveTab('health')}
+            onClick={() => goTab('health')}
           >
             <Activity size={19} />
             Health
           </button>
           <button
             className={`bottom-nav-item ${activeTab === 'feed' ? 'active' : ''}`}
-            onClick={() => setActiveTab('feed')}
+            onClick={() => goTab('feed')}
           >
             <Rss size={19} />
             Feed
@@ -826,10 +835,12 @@ function AppContent() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <QueryClientProvider client={queryClient}>
-        <AppContent />
-      </QueryClientProvider>
-    </AuthProvider>
+    <BrowserRouter basename="/admin">
+      <AuthProvider>
+        <QueryClientProvider client={queryClient}>
+          <AppContent />
+        </QueryClientProvider>
+      </AuthProvider>
+    </BrowserRouter>
   );
 }
