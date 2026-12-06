@@ -1,7 +1,13 @@
 import { useState } from 'react';
 import { AlertTriangle, ArrowLeft, Pencil } from 'lucide-react';
 import type { LibraryItem, TitleRecord } from '../types.js';
-import { summariseShow, type EpisodeCell, type SeasonSummary } from '../library.js';
+import {
+  formatEpisodes,
+  overlapsByRule,
+  summariseShow,
+  type EpisodeCell,
+  type SeasonSummary,
+} from '../library.js';
 import { NUMBERING_OPTIONS } from '../numbering.js';
 
 // One show: pick a season, see every episode as a tappable square, see which
@@ -49,7 +55,9 @@ export function LibraryShowView({ show, onBack, onEditRule, onRemapRule, onEditT
       r.torrentName ?? `torrent ${r.torrentHash.slice(0, 8)}`,
     ]),
   );
+  const overlaps = overlapsByRule(season?.season.rules ?? []);
   const pickedCell = season?.cells.find((c) => c.episode === picked) ?? null;
+  const pickedRuleIds = new Set(pickedCell?.sources.map((src) => src.ruleId) ?? []);
   const poster = show.posterUrl ?? show.kinopoiskPosterUrl;
   const providers = [
     ['TMDB', show.tmdbId],
@@ -204,16 +212,29 @@ export function LibraryShowView({ show, onBack, onEditRule, onRemapRule, onEditT
               <ul className="source-list">
                 {season.season.rules.map((rule) => {
                   const mode = NUMBERING_OPTIONS.find((o) => o.value === rule.numbering);
+                  const overlap = overlaps.get(rule.id) ?? [];
+                  const mapsPicked = pickedRuleIds.has(rule.id);
                   return (
-                    <li key={rule.id} className="source-row">
+                    <li key={rule.id} className={`source-row ${mapsPicked ? 'highlight' : ''}`}>
                       <div className="source-text">
                         <span className="source-name" title={rule.torrentHash}>
                           {rule.torrentName ?? `Torrent ${rule.torrentHash.slice(0, 8)}`}
                         </span>
                         <span className="source-meta">
-                          {mode?.label ?? rule.numbering} ·{' '}
+                          {rule.episodes.length > 0
+                            ? `Episodes ${formatEpisodes(rule.episodes)}`
+                            : 'No episodes mapped'}{' '}
+                          · {mode?.label ?? rule.numbering} ·{' '}
                           {rule.source === 'manual' ? 'Set by you' : 'Automatic'}
                         </span>
+                        {overlap.length > 0 && (
+                          <span className="source-warn">
+                            Also claimed by another torrent: episodes {formatEpisodes(overlap)}
+                          </span>
+                        )}
+                        {mapsPicked && pickedCell && (
+                          <span className="source-warn">Maps episode {pickedCell.episode}</span>
+                        )}
                       </div>
                       <div className="source-actions">
                         <button

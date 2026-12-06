@@ -2493,3 +2493,11 @@ textarea:focus {
   color: var(--text-dim);
   overflow-wrap: anywhere;
 }
+
+.source-row.highlight {
+  background: var(--accent-attention-bg);
+}
+.source-warn {
+  font-size: 12px;
+  color: var(--accent-attention);
+}

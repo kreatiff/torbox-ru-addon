@@ -112,3 +112,27 @@ export function seasonRangeLabel(seasons: SeasonSummary[]): string {
   if (seasons.length === 1) return `Season ${lo}`;
   return lo === hi ? `Season ${lo}` : `${seasons.length} seasons`;
 }
+
+// [1,2,3,5,6] -> "1–3, 5–6"
+export function formatEpisodes(episodes: number[]): string {
+  const sorted = [...new Set(episodes)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  for (let i = 0; i < sorted.length;) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1] === (sorted[j] as number) + 1) j++;
+    parts.push(j > i ? `${sorted[i]}–${sorted[j]}` : String(sorted[i]));
+    i = j + 1;
+  }
+  return parts.join(', ');
+}
+
+// Episodes a rule shares with at least one other rule of the same season.
+// Those are the doubled episodes, attributed: it is how a human finds which
+// torrent to fix.
+export function overlapsByRule(rules: { id: string; episodes: number[] }[]): Map<string, number[]> {
+  const claimed = new Map<number, number>();
+  for (const r of rules) for (const e of r.episodes) claimed.set(e, (claimed.get(e) ?? 0) + 1);
+  return new Map(
+    rules.map((r) => [r.id, r.episodes.filter((e) => (claimed.get(e) ?? 0) > 1)] as const),
+  );
+}

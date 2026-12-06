@@ -171,6 +171,8 @@ export interface LibraryRule {
   numbering: string;
   source: string;
   torrentName: string | null;
+  // Episodes of this season the rule currently maps.
+  episodes: number[];
 }
 
 export interface LibrarySeason {

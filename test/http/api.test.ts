@@ -782,7 +782,9 @@ describe.skipIf(!hasTestDb)('GET /api/library (real Postgres)', () => {
         torrentHash: 'h1',
         numbering: 'sequential',
         source: 'manual',
-        torrentName: null,
+        // Manual rules store no torrent_name, so the torrent's own name stands in.
+        torrentName: 'Show S01',
+        episodes: [1],
       },
     ]);
     await app.close();
@@ -1868,6 +1870,9 @@ describe.skipIf(!hasTestDb)('GET /api/library duplicate paths (real Postgres)', 
     });
     const ep = res.json()[0].seasons[0].episodes[0];
     expect(ep.count).toBe(2);
+    const rules = res.json()[0].seasons[0].rules as { torrentName: string; episodes: number[] }[];
+    expect(rules.map((r) => r.torrentName).sort()).toEqual(['Show ep 0', 'Show ep 1']);
+    expect(rules.every((r) => r.episodes.join() === '1')).toBe(true);
     expect(ep.sources.map((s: { ruleId: string }) => s.ruleId).sort()).toEqual([...ruleIds].sort());
     await app.close();
   });

@@ -832,9 +832,21 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
               sources: row.sources as { path: string; ruleId: string }[],
             }));
 
-            // Query all rules for this title + season across all torrents
+            // All rules for this title + season, with what a human needs to
+            // tell them apart: the torrent's real name (manual rules store no
+            // torrent_name, which left rows reading "Torrent 1fcb8768") and
+            // the episodes each rule actually produces mappings for.
             const rulesResult = await pool.query(
-              'select * from rules where title_id = $1 and season = $2',
+              `select r.*, t.raw_name_at_ingest,
+                      coalesce((
+                        select array_agg(distinct m.episode order by m.episode)
+                        from mappings m
+                        where m.rule_id = r.id and m.title_id = r.title_id and m.season = r.season
+                      ), '{}') as episodes
+               from rules r
+               left join torrents t on t.hash = r.torrent_hash
+               where r.title_id = $1 and r.season = $2
+               order by r.created_at`,
               [t.id, s.seasonNumber],
             );
 
@@ -848,7 +860,8 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
                 torrentHash: r.torrent_hash,
                 numbering: r.numbering,
                 source: r.source,
-                torrentName: r.torrent_name ?? null,
+                torrentName: r.torrent_name ?? r.raw_name_at_ingest ?? null,
+                episodes: (r.episodes as number[]).map(Number),
               })),
             };
           }),
