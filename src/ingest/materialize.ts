@@ -2,6 +2,7 @@ import { NotFoundError } from '../db/errors.js';
 import { listVideoFilesForTorrent } from '../db/repositories/filesRepo.js';
 import { listMappingsForRule, replaceMappingsForRule } from '../db/repositories/mappingsRepo.js';
 import { getRuleById, listRules } from '../db/repositories/rulesRepo.js';
+import { listTorrentRecency } from '../db/repositories/torrentsRepo.js';
 import { logger } from '../logger.js';
 import { expandRule } from '../resolve/expandRule.js';
 import { MEDIUM_SCORE_THRESHOLD } from '../resolve/confidence.js';
@@ -40,47 +41,106 @@ function sameMappings(desired: Mapping[], current: Mapping[]): boolean {
 }
 
 /**
- * Reconcile one rule: expand it, and write only if the result differs from
- * what's already stored.
+ * Reconcile every rule of one title together, because "which torrent owns an
+ * episode" is a question about the group, not about one rule.
  *
- * The check-then-write matters because rebuildAllMappings runs over every
- * rule on every ingest tick (see its own comment for why that stays), and
- * replaceMappingsForRule is a delete-plus-reinsert. Unconditionally, that
- * rewrote every mapping row in the library every INGEST_INTERVAL_MINUTES
- * whether or not anything had changed -- pure write amplification, and dead
- * tuples for autovacuum to chase. In the steady state this now writes
- * nothing at all while still *checking* everything, so the self-healing
- * property callers rely on (downloadFeedEntry's pre-mapped rules become
- * mappings as soon as the torrent's files land) is unchanged.
+ * Latest wins: when several rules produce a mapping for the same (season,
+ * episode), only the rule whose torrent is newest keeps it. Active torrents
+ * outrank gone ones, so a deleted torrent never hides a working older one,
+ * and equal ages fall back to rule creation order (listRules order, later
+ * wins). The decision is per episode, so an older complete-season torrent
+ * still supplies every episode a newer partial one does not cover. Mappings
+ * from the same rule are never touched; two files of one rule landing on an
+ * episode is that rule's own business.
+ *
+ * It is applied here, to the desired set, rather than as a delete after the
+ * fact: rebuildFor compares desired with stored to avoid rewriting every
+ * tick, and a post-hoc delete would make that comparison fail forever.
+ *
+ * The write check-then-write rationale from before still holds: rebuildAll
+ * runs over everything every tick, and in the steady state writes nothing.
  */
-async function rebuildFor(rule: Rule): Promise<{ mappings: Mapping[]; rewritten: boolean }> {
-  const files = await listVideoFilesForTorrent(rule.torrentHash);
-  const ruleFiles: RuleFile[] = files.map((f) => ({
-    id: f.id,
-    path: f.rawPath,
-    isVideo: f.isVideo,
-  }));
-  const mappings = expandRule(rule, ruleFiles);
-
-  const current = await listMappingsForRule(rule.id);
-  if (sameMappings(mappings, current)) {
-    return { mappings, rewritten: false };
+async function reconcileGroup(rules: Rule[]): Promise<{
+  mappingsByRule: Map<string, Mapping[]>;
+  rewritten: number;
+  failed: number;
+}> {
+  const expanded = new Map<string, Mapping[]>();
+  let failed = 0;
+  for (const rule of rules) {
+    try {
+      const files = await listVideoFilesForTorrent(rule.torrentHash);
+      const ruleFiles: RuleFile[] = files.map((f) => ({
+        id: f.id,
+        path: f.rawPath,
+        isVideo: f.isVideo,
+      }));
+      expanded.set(rule.id, expandRule(rule, ruleFiles));
+    } catch (err) {
+      failed++;
+      logger.error({ err, ruleId: rule.id }, 'failed to rebuild mappings for rule');
+    }
   }
 
-  await replaceMappingsForRule(rule.id, mappings);
-  return { mappings, rewritten: true };
+  const recency = await listTorrentRecency([...new Set(rules.map((r) => r.torrentHash))]);
+  const order = new Map(rules.map((r, i) => [r.id, i]));
+  const beats = (a: Rule, b: Rule): boolean => {
+    const ra = recency.get(a.torrentHash);
+    const rb = recency.get(b.torrentHash);
+    const activeA = ra?.active ?? false;
+    const activeB = rb?.active ?? false;
+    if (activeA !== activeB) return activeA;
+    const ta = ra?.addedMs ?? 0;
+    const tb = rb?.addedMs ?? 0;
+    if (ta !== tb) return ta > tb;
+    return (order.get(a.id) ?? 0) > (order.get(b.id) ?? 0);
+  };
+
+  const rulesById = new Map(rules.map((r) => [r.id, r]));
+  const winner = new Map<string, Rule>();
+  for (const [ruleId, mappings] of expanded) {
+    const rule = rulesById.get(ruleId) as Rule;
+    for (const m of mappings) {
+      const key = `${m.season}:${m.episode}`;
+      const current = winner.get(key);
+      if (!current || beats(rule, current)) winner.set(key, rule);
+    }
+  }
+
+  const mappingsByRule = new Map<string, Mapping[]>();
+  let rewritten = 0;
+  for (const [ruleId, mappings] of expanded) {
+    const desired = mappings.filter((m) => winner.get(`${m.season}:${m.episode}`)?.id === ruleId);
+    mappingsByRule.set(ruleId, desired);
+    const current = await listMappingsForRule(ruleId);
+    if (!sameMappings(desired, current)) {
+      await replaceMappingsForRule(ruleId, desired);
+      rewritten++;
+    }
+  }
+  return { mappingsByRule, rewritten, failed };
+}
+
+/** Rules of one title that take part in reconciliation: everything except
+ * rules still pending human review, plus `include` (the rule just saved,
+ * which the callers have already committed). */
+function groupFor(all: Rule[], titleId: string | null, include?: Rule): Rule[] {
+  return all.filter((r) => r.titleId === titleId && (r.id === include?.id || !isPendingReview(r)));
 }
 
 /** Orchestration: DB read -> expandRule (pure) -> DB write. This is the only
  * place `mappings` ever gets written (§4: "materialised from rules; safe to
- * rebuild" -- never edited row-by-row). */
+ * rebuild" -- never edited row-by-row). Returns what the rule ends up with
+ * after overlaps with the title's other rules are resolved, which can be
+ * fewer mappings than it expands to. */
 export async function rebuildMappingsForRule(ruleId: string): Promise<Mapping[]> {
   const rule = await getRuleById(ruleId);
   if (!rule) {
     throw new NotFoundError(`rule ${ruleId}`);
   }
-  const { mappings } = await rebuildFor(rule);
-  return mappings;
+  const group = groupFor(await listRules(), rule.titleId, rule);
+  const { mappingsByRule } = await reconcileGroup(group);
+  return mappingsByRule.get(rule.id) ?? [];
 }
 
 export interface RebuildAllSummary {
@@ -104,24 +164,26 @@ export interface RebuildAllSummary {
  * failing is logged and skipped rather than aborting the rest.
  */
 export async function rebuildAllMappings(): Promise<RebuildAllSummary> {
-  const rules = await listRules();
+  const rules = (await listRules()).filter((r) => !isPendingReview(r));
+  const byTitle = new Map<string | null, Rule[]>();
+  for (const rule of rules) {
+    byTitle.set(rule.titleId, [...(byTitle.get(rule.titleId) ?? []), rule]);
+  }
+
   let rulesProcessed = 0;
   let rulesRewritten = 0;
   let rulesFailed = 0;
-
-  for (const rule of rules) {
-    if (isPendingReview(rule)) {
-      continue;
-    }
+  for (const [titleId, group] of byTitle) {
     try {
-      const { rewritten } = await rebuildFor(rule);
-      rulesProcessed++;
-      if (rewritten) {
-        rulesRewritten++;
-      }
+      const { mappingsByRule, rewritten, failed } = await reconcileGroup(
+        groupFor(group, titleId, undefined),
+      );
+      rulesProcessed += mappingsByRule.size;
+      rulesRewritten += rewritten;
+      rulesFailed += failed;
     } catch (err) {
-      rulesFailed++;
-      logger.error({ err, ruleId: rule.id }, 'failed to rebuild mappings for rule');
+      rulesFailed += group.length;
+      logger.error({ err, titleId }, 'failed to reconcile mappings for title');
     }
   }
 

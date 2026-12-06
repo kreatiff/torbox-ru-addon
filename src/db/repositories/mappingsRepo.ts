@@ -52,9 +52,9 @@ export async function listMappingsForRule(ruleId: string): Promise<Mapping[]> {
 /**
  * Powers the addon's stream route (Milestone 3): every file currently
  * mapped to a given (title, season, episode), via the index created
- * alongside this table. More than one row is possible by design (§4:
- * "multiple files may map to the same episode" -- e.g. an "8 из 13" torrent
- * superseded by a "13 из 13" one; both held).
+ * alongside this table. Across different rules the latest torrent owns an
+ * episode (see reconcileGroup in ingest/materialize.ts), so more than one row
+ * now only happens when a single rule maps several files to it.
  */
 export async function findMappingsForEpisode(
   titleId: string,

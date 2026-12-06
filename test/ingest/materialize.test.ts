@@ -4,7 +4,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { hasTestDb, truncateAll } from '../db/testDb.js';
 import { pool } from '../../src/db/pool.js';
-import { rebuildAllMappings, type RebuildAllSummary } from '../../src/ingest/materialize.js';
+import {
+  rebuildAllMappings,
+  rebuildMappingsForRule,
+  type RebuildAllSummary,
+} from '../../src/ingest/materialize.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const seedSql = readFileSync(
@@ -23,6 +27,83 @@ async function mappingsFor(torrentHash: string) {
   );
   return result.rows;
 }
+
+describe.skipIf(!hasTestDb)('overlapping rules: the latest torrent owns the episode', () => {
+  let titleId: string;
+
+  async function addTorrent(hash: string, addedAt: string, files: number, status = 'active') {
+    await pool.query(
+      `insert into torrents (hash, torbox_id, raw_name_at_ingest, added_at, status, last_seen)
+       values ($1, $2, $1, $3, $4, now())`,
+      [hash, Math.floor(Math.random() * 1e9), addedAt, status],
+    );
+    for (let i = 1; i <= files; i++) {
+      await pool.query(
+        `insert into files (torrent_hash, torbox_file_id, raw_path, size, is_video)
+         values ($1, $2, $3, 100, true)`,
+        [hash, i, `Show/${hash}-e${String(i).padStart(2, '0')}.mp4`],
+      );
+    }
+    const rule = await pool.query(
+      `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, confidence, source)
+       values ($1, $2, 1, 'sequential', 'natural', 1, 1.0, 'manual') returning id`,
+      [hash, titleId],
+    );
+    return rule.rows[0].id as string;
+  }
+
+  async function owners(): Promise<Record<number, string>> {
+    const r = await pool.query(
+      `select m.episode, f.torrent_hash from mappings m join files f on f.id = m.file_id order by m.episode`,
+    );
+    return Object.fromEntries(r.rows.map((x) => [x.episode as number, x.torrent_hash as string]));
+  }
+
+  beforeAll(async () => {
+    await truncateAll();
+    const t = await pool.query(`insert into titles (name_ru) values ('Show') returning id`);
+    titleId = t.rows[0].id as string;
+  });
+  afterAll(async () => {
+    await truncateAll();
+  });
+
+  it('keeps the newest torrent per episode and lets the older one fill the rest', async () => {
+    await addTorrent('old-full', '2025-01-01T00:00:00Z', 6);
+    await addTorrent('new-part', '2025-03-01T00:00:00Z', 3);
+    await rebuildAllMappings();
+    expect(await owners()).toEqual({
+      1: 'new-part',
+      2: 'new-part',
+      3: 'new-part',
+      4: 'old-full',
+      5: 'old-full',
+      6: 'old-full',
+    });
+  });
+
+  it('does not rewrite anything on the next run', async () => {
+    const again = await rebuildAllMappings();
+    expect(again.rulesRewritten).toBe(0);
+  });
+
+  it('a gone torrent never hides an active older one', async () => {
+    await pool.query(`update torrents set status = 'gone' where hash = 'new-part'`);
+    await rebuildAllMappings();
+    expect(Object.values(await owners()).every((h) => h === 'old-full')).toBe(true);
+  });
+
+  it('saving a rule for a newer torrent takes the episodes over immediately', async () => {
+    await pool.query(`update torrents set status = 'active' where hash = 'new-part'`);
+    const newer = await addTorrent('newest', '2025-06-01T00:00:00Z', 2);
+    const mine = await rebuildMappingsForRule(newer);
+    expect(mine).toHaveLength(2);
+    const o = await owners();
+    expect(o[1]).toBe('newest');
+    expect(o[2]).toBe('newest');
+    expect(o[3]).toBe('new-part');
+  });
+});
 
 // Exercises the literal Build Order Milestone 2 requirement (spec §6):
 // hand-written SQL rules, materialised through the real DB layer end to

@@ -201,3 +201,26 @@ export async function deleteGoneTorrents(): Promise<number> {
   const result = await pool.query(`delete from torrents where status = 'gone'`);
   return result.rowCount ?? 0;
 }
+
+export interface TorrentRecency {
+  active: boolean;
+  /** When the torrent was added to TorBox, else when we first saw it. */
+  addedMs: number;
+}
+
+/** What materialize needs to decide which of several torrents claiming the
+ * same episode is "latest". Unknown hashes are simply absent from the map. */
+export async function listTorrentRecency(hashes: string[]): Promise<Map<string, TorrentRecency>> {
+  if (hashes.length === 0) return new Map();
+  const result = await pool.query(
+    `select hash, status, coalesce(added_at, first_seen) as at
+     from torrents where hash = any($1::text[])`,
+    [hashes],
+  );
+  return new Map(
+    result.rows.map((r) => [
+      r.hash as string,
+      { active: r.status === 'active', addedMs: new Date(r.at as string | Date).getTime() },
+    ]),
+  );
+}
