@@ -1937,16 +1937,29 @@ describe('Admin API - login redirect for browser navigations', () => {
 
   it('/auth/google only remembers same-site paths', async () => {
     const app = await build();
-    for (const next of ['https://evil.example/x', '//evil.example', '/\\evil.example']) {
+    const remembered = async (next: string) => {
       const res = await app.inject({
         method: 'GET',
         url: `/auth/google?next=${encodeURIComponent(next)}`,
       });
       expect(res.statusCode).toBe(302);
-      // No session value was stored for a rejected target, so the cookie
-      // carries nothing beyond the OAuth state.
-      const cookie = String(res.headers['set-cookie'] ?? '');
-      expect(cookie).toContain('session=');
+      const cookie = res.cookies.find((c) => c.name === 'session');
+      return app.decodeSecureSession(cookie?.value ?? '')?.get('returnTo');
+    };
+    for (const next of [
+      'https://evil.example/x',
+      '//evil.example',
+      '/\\evil.example',
+      // Browsers drop tabs and newlines, turning these into //evil.example.
+      '/\t/evil.example',
+      '/\n/evil.example',
+      '/\r/evil.example',
+      '\t//evil.example',
+    ]) {
+      expect(await remembered(next), JSON.stringify(next)).toBeUndefined();
+    }
+    for (const next of ['/api/feed/4/download', '/admin/library/1?rule=a%20b#x']) {
+      expect(await remembered(next)).toBe(next);
     }
     await app.close();
   });

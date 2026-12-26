@@ -37,9 +37,16 @@ function codeChallenge(verifier: string): string {
 
 // Only same-site absolute paths: anything else (a full URL, `//host`, a
 // backslash trick) would turn the login redirect into an open redirect.
+// Control characters are refused outright because browsers drop tabs and
+// newlines while parsing, so "/<tab>/host" is followed as "//host". The final
+// origin check uses the same URL parsing rules a browser does.
 function safeReturnPath(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f\\]/.test(value)) return null;
+  if (!value.startsWith('/') || value.startsWith('//')) return null;
+  const base = 'http://internal.invalid';
+  if (!URL.canParse(value, base) || new URL(value, base).origin !== base) return null;
   return value;
 }
 
