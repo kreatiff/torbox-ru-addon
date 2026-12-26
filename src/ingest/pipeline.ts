@@ -5,6 +5,7 @@ import { throttledMap } from '../torbox/rateLimit.js';
 import type { TorboxFile, TorboxTorrent } from '../torbox/schemas.js';
 import {
   listActiveUnruledTorrents,
+  listFetchedHashesWithoutFiles,
   listKnownHashes,
   markAbsentGone,
   markFilesFetched,
@@ -18,10 +19,11 @@ import {
 import {
   findOrCreateTitle,
   findTitleByCleanedName,
+  getTitleById,
   listAll as listAllTitles,
   type Title,
 } from '../db/repositories/titlesRepo.js';
-import { getProviderSeason, upsertProviderSeason } from '../db/repositories/providerSeasonsRepo.js';
+import { getOrRefreshProviderSeason } from '../metadata/providerSeasonCache.js';
 import {
   filterExistingTopicIds,
   upsertFeedEntry,
@@ -34,21 +36,18 @@ import {
   formatEpisodeRange,
   type ProcessedEpisodeNotification,
 } from '../notify/discord.js';
-import { logActivity } from '../db/repositories/activityLogRepo.js';
-import { proposeRule } from '../resolve/proposeRule.js';
-import { upsertRule } from '../db/repositories/rulesRepo.js';
+import { logActivity, pruneActivity } from '../db/repositories/activityLogRepo.js';
+import { proposeRule, COMMIT_CONFIDENCE } from '../resolve/proposeRule.js';
+import { upsertRule, listQueuedProviderMismatchRules } from '../db/repositories/rulesRepo.js';
+import type { Rule } from '../resolve/types.js';
 import { listSplitsForTitle } from '../db/repositories/seasonSplitsRepo.js';
+import { expandRule } from '../resolve/expandRule.js';
+import { toProviderEpisode, type SeasonSplit } from '../resolve/splits.js';
 import { rebuildAllMappings, rebuildMappingsForRule } from './materialize.js';
 import { isVideoFile } from './isVideoFile.js';
-import type { ProviderSeasonRow } from '../db/schema.types.js';
 import type { TitleMatch } from '../resolve/confidence.js';
-import {
-  fetchExternalIds,
-  fetchSeasonDetails,
-  searchTitles,
-  type TmdbSearchResult,
-} from '../metadata/tmdb.js';
-import { extractEpisodes, type LlmExtraction } from '../llm/opencodeZen.js';
+import { fetchExternalIds, searchTitles, type TmdbSearchResult } from '../metadata/tmdb.js';
+import { extractEpisodes, type LlmExtraction } from '../llm/deepseek.js';
 import { fetchFeed, matchEntries } from '../rutracker/index.js';
 
 export interface IngestSummary {
@@ -64,7 +63,10 @@ export interface IngestSummary {
   proposalsCreated: number;
   proposalsAutoCommitted: number;
   proposalsQueued: number;
+  queuedProviderMismatchesChecked: number;
+  queuedProviderMismatchesPromoted: number;
   rulesRebuilt: number;
+  rulesRewritten: number;
   rulesFailed: number;
 }
 
@@ -115,7 +117,7 @@ export async function resolveTitleMatch(llm: LlmExtraction): Promise<TitleResolu
     (await findTitleByCleanedName(llm.title)) ??
     (llm.titleEn ? await findTitleByCleanedName(llm.titleEn) : null);
   if (existing) {
-    return { title: existing, titleMatch: await toTitleMatch(existing, llm.season) };
+    return { title: existing, titleMatch: await toTitleMatch(existing, llm) };
   }
 
   // Same title-then-titleEn fallback as the DB lookup above: a
@@ -164,7 +166,7 @@ export async function resolveTitleMatch(llm: LlmExtraction): Promise<TitleResolu
     posterUrl: match.posterUrl ?? null,
   });
 
-  return { title: created, titleMatch: await toTitleMatch(created, llm.season) };
+  return { title: created, titleMatch: await toTitleMatch(created, llm) };
 }
 
 /** When the LLM gave a year, prefer TMDB's top result whose year matches
@@ -186,60 +188,173 @@ function pickBestTmdbMatch(
   return results[0] ?? null;
 }
 
-async function toTitleMatch(title: Title, season: number): Promise<TitleMatch> {
-  const tmdbSeasons = await fetchTmdbSeason(title.id, title.tmdbId, season);
+async function toTitleMatch(title: Title, llm: LlmExtraction): Promise<TitleMatch> {
+  const splits = await listSplitsForTitle(title.id);
+  const tmdbSeasons = await fetchTmdbSeason(title.id, title.tmdbId, llm, splits);
   return {
     titleId: title.id,
     nameRu: title.nameRu,
     nameEn: title.nameEn,
     seasons: tmdbSeasons,
-    splits: await listSplitsForTitle(title.id),
+    splits,
   };
 }
 
-// An airing season keeps gaining episodes on TMDB, and a proposal checked
-// against last month's list gets queued for no reason.
-const PROVIDER_SEASON_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-function toProviderSeason(row: ProviderSeasonRow): TitleMatch['seasons'][number] {
-  return {
-    season: row.season,
-    episode_count: row.episode_count,
-    episodes: row.episodes.map((e) => ({ episode: e.episode, air_date: e.air_date ?? null })),
-  };
-}
-
+/**
+ * Wraps getOrRefreshProviderSeason with the episode numbers this specific
+ * LLM extraction needs, so a torrent carrying an episode the cache hasn't
+ * seen yet (e.g. this week's new episode of an airing show) forces a live
+ * TMDB re-fetch instead of trusting a stale cached season list -- see
+ * providerSeasonCache.ts for why that distinction matters.
+ */
 async function fetchTmdbSeason(
   titleId: string,
   tmdbId: number | null,
-  season: number,
+  llm: LlmExtraction,
+  splits: SeasonSplit[],
 ): Promise<TitleMatch['seasons']> {
   if (!tmdbId) {
     return [];
   }
-  const cached = await getProviderSeason(titleId, season, 'tmdb');
-  if (cached && Date.now() - cached.fetched_at.getTime() < PROVIDER_SEASON_MAX_AGE_MS) {
-    return [toProviderSeason(cached)];
+  // The LLM reports the release's own numbers; TMDB is asked about the
+  // numbers they become once split episodes are accounted for.
+  const requiredEpisodes = llm.files.flatMap((f) =>
+    f.episode === null ? [] : [toProviderEpisode(llm.season, f.episode, f.part ?? null, splits)],
+  );
+  const row = await getOrRefreshProviderSeason(titleId, tmdbId, llm.season, requiredEpisodes);
+  if (!row) {
+    return [];
   }
-  try {
-    const episodes = await fetchSeasonDetails(tmdbId, season);
-    if (episodes.length > 0) {
-      const saved = await upsertProviderSeason({
-        title_id: titleId,
-        season,
-        source: 'tmdb',
-        episode_count: episodes.length,
-        episodes: episodes.map((e) => ({ episode: e.episode, air_date: e.air_date ?? null })),
-      });
-      return [toProviderSeason(saved)];
+  return [
+    {
+      season: row.season,
+      episode_count: row.episode_count,
+      episodes: row.episodes.map((e) => ({ episode: e.episode, air_date: e.air_date ?? null })),
+    },
+  ];
+}
+
+interface QueuedRetryResult {
+  checked: number;
+  promoted: number;
+  notifications: ProcessedEpisodeNotification[];
+}
+
+/** The provider episodes a queued rule would map in its own season -- exactly
+ * what needs to be "known" to TMDB before it can be promoted. Expanded rather
+ * than read off the exceptions, which hold the release's numbers. */
+async function requiredEpisodesForRule(rule: Rule): Promise<number[]> {
+  if (rule.titleId === null) return [];
+  const files = await listVideoFilesForTorrent(rule.torrentHash);
+  const mappings = expandRule(
+    rule,
+    files.map((f) => ({ id: f.id, path: f.rawPath, isVideo: f.isVideo })),
+    await listSplitsForTitle(rule.titleId),
+  );
+  return mappings.filter((m) => m.season === rule.season).map((m) => m.episode);
+}
+
+/**
+ * Re-checks every rule queued solely because episodesWithinProvider
+ * rejected it (PROVIDER_MISMATCH_REASON_PREFIX) and promotes any whose
+ * required episodes TMDB now lists. These rules already carry a full
+ * per-file episode assignment from their original LLM run (proposeRule
+ * always emits `numbering: 'manual'` -- see numbering.ts's expandManual),
+ * so promoting one needs no new LLM call: just a fresh TMDB season lookup
+ * (via getOrRefreshProviderSeason, which only hits the network when the
+ * cached row doesn't already cover what's required) and a mapping rebuild.
+ * Runs every ingest cycle, same cadence as everything else in runIngest --
+ * cheap when nothing has changed, since a season that still doesn't cover
+ * the required episode(s) just means one more TMDB call next time.
+ */
+async function retryQueuedProviderMismatches(): Promise<QueuedRetryResult> {
+  const queued = await listQueuedProviderMismatchRules();
+  let promoted = 0;
+  const notifications: ProcessedEpisodeNotification[] = [];
+
+  for (const rule of queued) {
+    if (!rule.titleId) {
+      continue;
     }
-  } catch (err) {
-    logger.warn(
-      { err, titleId, tmdbId, season },
-      'Failed to fetch TMDB season for auto-proposed title',
+    const title = await getTitleById(rule.titleId);
+    if (!title) {
+      continue;
+    }
+
+    const requiredEpisodes = await requiredEpisodesForRule(rule);
+    if (requiredEpisodes.length === 0) {
+      continue;
+    }
+
+    const row = await getOrRefreshProviderSeason(
+      rule.titleId,
+      title.tmdbId,
+      rule.season,
+      requiredEpisodes,
     );
+    const known = new Set((row?.episodes ?? []).map((e) => e.episode));
+    if (!requiredEpisodes.every((ep) => known.has(ep))) {
+      continue;
+    }
+
+    try {
+      const savedRule = await upsertRule({
+        torrentHash: rule.torrentHash,
+        titleId: rule.titleId,
+        season: rule.season,
+        numbering: rule.numbering,
+        sort: rule.sort,
+        startEpisode: rule.startEpisode,
+        absoluteOffset: rule.absoluteOffset,
+        exceptions: rule.exceptions,
+        confidence: COMMIT_CONFIDENCE,
+        source: rule.source,
+        proposalReason: `Auto-recovered: TMDB now lists season ${rule.season} episode(s) ${requiredEpisodes.join(', ')} that were missing when this torrent first queued.`,
+        // Out of the Queue, so no longer queued for any reason -- and this
+        // is the write that stops the next run from re-finding it here.
+        queueReason: null,
+        torrentName: rule.torrentName,
+        releaseNumbering: rule.releaseNumbering,
+      });
+      const mappings = await rebuildMappingsForRule(savedRule.id);
+      promoted++;
+
+      const episodesBySeason = new Map<number, Set<number>>();
+      for (const m of mappings) {
+        const episodes = episodesBySeason.get(m.season) ?? new Set<number>();
+        episodes.add(m.episode);
+        episodesBySeason.set(m.season, episodes);
+      }
+      for (const [season, episodes] of episodesBySeason) {
+        const episodeList = [...episodes];
+        notifications.push({ titleName: title.nameRu, season, episodes: episodeList });
+        await logActivity(
+          'system',
+          `${title.nameRu} — ${formatEpisodeRange(season, episodeList)} processed and added to the library (was queued waiting on TMDB).`,
+          {
+            kind: 'auto_mapped',
+            data: {
+              titleId: title.id,
+              titleName: title.nameRu,
+              season,
+              episodes: episodeList.sort((a, b) => a - b),
+              hash: rule.torrentHash,
+              via: 'tmdb_catch_up',
+            },
+          },
+        );
+      }
+    } catch (err) {
+      logger.warn({ err, ruleId: rule.id }, 'failed to promote queued provider-mismatch rule');
+    }
   }
-  return cached ? [toProviderSeason(cached)] : [];
+
+  return { checked: queued.length, promoted, notifications };
+}
+
+export interface PollFeedResult {
+  feedEntriesMatched: number;
+  feedEntriesNew: number;
 }
 
 /**
@@ -248,8 +363,11 @@ async function fetchTmdbSeason(
  * matched entries into feed_entries. Unmatched entries are dropped unless
  * RUTRACKER_STORE_UNMATCHED is set, keeping the table library-scoped and
  * bounded. Purely observational -- never touches torrents/rules/mappings.
+ * Exported (and wrapped by pollFeedDeduped below) so the admin "Refresh
+ * Feed" button can poll just this step without paying for a full
+ * runIngest() (TorBox mylist + LLM extraction), which is what makes it slow.
  */
-async function pollFeed(): Promise<{ feedEntriesMatched: number; feedEntriesNew: number }> {
+export async function pollFeed(): Promise<PollFeedResult> {
   const feedEntries = await fetchFeed();
   if (feedEntries.length === 0) {
     return { feedEntriesMatched: 0, feedEntriesNew: 0 };
@@ -301,6 +419,10 @@ async function pollFeed(): Promise<{ feedEntriesMatched: number; feedEntriesNew:
       await logActivity(
         'rutracker',
         titleName ? `Matched "${entry.rawTitle}" to ${titleName}.` : `Matched "${entry.rawTitle}".`,
+        {
+          kind: 'feed_matched',
+          data: { topicId: entry.topicId, titleId: entry.titleId, rawTitle: entry.rawTitle },
+        },
       );
     }
 
@@ -336,6 +458,9 @@ export async function runIngest(): Promise<IngestSummary> {
   // downloadFeedEntry's preMapIfPossible) without ever having had its files
   // fetched yet.
   const knownHashesBefore = await listKnownHashes();
+  // Known, but TorBox never gave us any files for them -- see
+  // listFetchedHashesWithoutFiles for why an empty answer isn't final.
+  const hashesWithoutFiles = await listFetchedHashesWithoutFiles();
 
   const mylist: TorboxTorrent[] = await getMylist();
   if (mylist.length === 0) {
@@ -359,8 +484,34 @@ export async function runIngest(): Promise<IngestSummary> {
   logger.info({ count: mylist.length }, 'torrents upserted');
 
   const newTorrents = mylist.filter((t) => !knownHashesBefore.has(t.hash));
-  const withInlineFiles = newTorrents.filter((t) => t.files !== undefined);
-  const needingFetch = newTorrents.filter((t) => t.files === undefined);
+  if (newTorrents.length > 0) {
+    // One summary line per run, not one per torrent: a first sync of a big
+    // TorBox library would otherwise bury everything else in the log. The
+    // names are capped for the same reason; the full list is not needed to
+    // know what arrived.
+    const shown = newTorrents.slice(0, 5).map((t) => t.name);
+    const more = newTorrents.length - shown.length;
+    await logActivity(
+      'torbox',
+      `Fetched ${newTorrents.length} new torrent${newTorrents.length === 1 ? '' : 's'} from TorBox: ${shown.join('; ')}${more > 0 ? ` and ${more} more` : ''}.`,
+      {
+        kind: 'torrents_fetched',
+        data: {
+          count: newTorrents.length,
+          torrents: newTorrents.slice(0, 20).map((t) => ({ hash: t.hash, name: t.name })),
+        },
+      },
+    );
+  }
+  // New hashes, plus known ones that still have no files stored -- see
+  // listFetchedHashesWithoutFiles. An inline list (even an empty one) is
+  // taken at face value and re-read next run if it's still empty; only a
+  // mylist entry that omits `files` costs a per-id call.
+  const needingFiles = mylist.filter(
+    (t) => !knownHashesBefore.has(t.hash) || hashesWithoutFiles.has(t.hash),
+  );
+  const withInlineFiles = needingFiles.filter((t) => t.files !== undefined);
+  const needingFetch = needingFiles.filter((t) => t.files === undefined);
 
   let filesUpserted = 0;
 
@@ -419,7 +570,7 @@ export async function runIngest(): Promise<IngestSummary> {
 
   // Milestone 5 (now LLM-based, see docs/decisions.md): propose rules for
   // active torrents that still have no rule. Throttled at
-  // OPENCODE_ZEN_REQUEST_DELAY_MS, same pattern as the TorBox per-file
+  // DEEPSEEK_REQUEST_DELAY_MS, same pattern as the TorBox per-file
   // fetch above -- free-tier LLM rate limits are a real near-term risk.
   const unruled = await listActiveUnruledTorrents();
   let proposalsCreated = 0;
@@ -486,8 +637,20 @@ export async function runIngest(): Promise<IngestSummary> {
               const episodeList = [...episodes];
               processedForNotification.push({ titleName, season, episodes: episodeList });
               await logActivity(
-                'torbox',
-                `${titleName} — ${formatEpisodeRange(season, episodeList)} processed and added to the library.`,
+                'ai',
+                `${titleName} — ${formatEpisodeRange(season, episodeList)} detected by AI and added to the library.`,
+                {
+                  kind: 'auto_mapped',
+                  data: {
+                    titleId: resolution?.title.id ?? null,
+                    titleName,
+                    season,
+                    episodes: episodeList.sort((a, b) => a - b),
+                    hash: torrent.hash,
+                    confidence: proposal.confidence,
+                    via: 'llm',
+                  },
+                },
               );
             }
           } catch (err) {
@@ -499,12 +662,30 @@ export async function runIngest(): Promise<IngestSummary> {
           }
         } else {
           proposalsQueued++;
+          await logActivity(
+            'ai',
+            `Needs your review: "${torrent.rawNameAtIngest}"${
+              resolution ? ` (looks like ${resolution.title.nameRu})` : ''
+            }.`,
+            {
+              kind: 'queued_for_review',
+              data: {
+                hash: torrent.hash,
+                rawName: torrent.rawNameAtIngest,
+                titleId: resolution?.title.id ?? null,
+                titleName: resolution?.title.nameRu ?? null,
+                season: proposal.season,
+                reason: proposal.queueReason,
+                confidence: proposal.confidence,
+              },
+            },
+          );
         }
       } catch (err) {
         logger.warn({ err, hash: torrent.hash }, 'failed to persist auto-proposed rule');
       }
     },
-    config.opencodeZenRequestDelayMs,
+    config.deepseekRequestDelayMs,
   );
   if (proposalsCreated > 0) {
     logger.info(
@@ -513,14 +694,33 @@ export async function runIngest(): Promise<IngestSummary> {
     );
   }
 
+  // Re-check rules that queued only because TMDB didn't yet list the
+  // episode -- may have caught up since. See retryQueuedProviderMismatches.
+  const queuedRetry = await retryQueuedProviderMismatches();
+  if (queuedRetry.checked > 0) {
+    logger.info(
+      { checked: queuedRetry.checked, promoted: queuedRetry.promoted },
+      'queued provider-mismatch rules re-checked',
+    );
+  }
+  processedForNotification.push(...queuedRetry.notifications);
+
   if (processedForNotification.length > 0) {
     await notifyDiscordEpisodesProcessed(processedForNotification);
   }
 
-  const { rulesProcessed: rulesRebuilt, rulesFailed } = await rebuildAllMappings();
+  const { rulesProcessed: rulesRebuilt, rulesRewritten, rulesFailed } = await rebuildAllMappings();
   if (rulesRebuilt > 0 || rulesFailed > 0) {
-    logger.info({ rulesRebuilt, rulesFailed }, 'mappings rebuilt for existing rules');
+    // rulesRewritten is the interesting number: rulesRebuilt counts every
+    // rule reconciled, which is the whole library every run by design.
+    logger.info(
+      { rulesRebuilt, rulesRewritten, rulesFailed },
+      'mappings reconciled for existing rules',
+    );
   }
+
+  // Retention: see pruneActivity. Cheap, indexed on `at`, and never throws.
+  await pruneActivity();
 
   const summary: IngestSummary = {
     webdavRefreshed,
@@ -535,7 +735,10 @@ export async function runIngest(): Promise<IngestSummary> {
     proposalsCreated,
     proposalsAutoCommitted,
     proposalsQueued,
+    queuedProviderMismatchesChecked: queuedRetry.checked,
+    queuedProviderMismatchesPromoted: queuedRetry.promoted,
     rulesRebuilt,
+    rulesRewritten,
     rulesFailed,
   };
   logger.info(summary, 'ingest run complete');
@@ -560,8 +763,40 @@ export function runIngestDeduped(): Promise<IngestSummary> {
   if (ingestInFlight) {
     return ingestInFlight;
   }
-  ingestInFlight = runIngest().finally(() => {
-    ingestInFlight = null;
-  });
+  ingestInFlight = runIngest()
+    .catch(async (err: unknown) => {
+      // The scheduler only writes this to the server log, which nobody
+      // watches. Surface it where the admin looks, then rethrow so callers
+      // still see the failure.
+      await logActivity(
+        'system',
+        `Ingest run failed: ${err instanceof Error ? err.message : String(err)}`,
+        { kind: 'ingest_failed', data: {} },
+      );
+      throw err;
+    })
+    .finally(() => {
+      ingestInFlight = null;
+    });
   return ingestInFlight;
+}
+
+let feedPollInFlight: Promise<PollFeedResult> | null = null;
+
+/**
+ * Coalescing wrapper around pollFeed(), same rationale as runIngestDeduped
+ * above: without it, two overlapping "Refresh Feed" clicks (or a click that
+ * lands mid-scheduled-ingest) could both read the same unnotified rows and
+ * send a duplicate Discord notification before either marks them notified.
+ * Does NOT share ingestInFlight -- a plain feed refresh should stay fast and
+ * not wait out an in-progress full ingest (TorBox mylist + LLM extraction).
+ */
+export function pollFeedDeduped(): Promise<PollFeedResult> {
+  if (feedPollInFlight) {
+    return feedPollInFlight;
+  }
+  feedPollInFlight = pollFeed().finally(() => {
+    feedPollInFlight = null;
+  });
+  return feedPollInFlight;
 }

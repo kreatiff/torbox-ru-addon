@@ -6,11 +6,11 @@ import { hasTestDb, truncateAll } from '../db/testDb.js';
 import { pool } from '../../src/db/pool.js';
 import { config } from '../../src/config.js';
 import { runIngest } from '../../src/ingest/pipeline.js';
-import { extractEpisodes } from '../../src/llm/opencodeZen.js';
+import { extractEpisodes } from '../../src/llm/deepseek.js';
 import { notifyDiscordEpisodesProcessed } from '../../src/notify/discord.js';
 import type * as DiscordModule from '../../src/notify/discord.js';
 
-vi.mock('../../src/llm/opencodeZen.js', () => ({
+vi.mock('../../src/llm/deepseek.js', () => ({
   extractEpisodes: vi.fn(),
 }));
 
@@ -88,7 +88,7 @@ function stubTorboxApi(opts: {
 describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
   beforeEach(async () => {
     await truncateAll();
-    // Default: no LLM extraction (as if OPENCODE_ZEN_API_KEY were unset) --
+    // Default: no LLM extraction (as if DEEPSEEK_API_KEY were unset) --
     // unruled torrents simply queue for manual review unless a test opts in
     // with its own mockImplementation/mockResolvedValueOnce below.
     vi.mocked(extractEpisodes).mockReset().mockResolvedValue(null);
@@ -160,6 +160,46 @@ describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
     const second = await runIngest();
     expect(second.perIdFetches).toBe(0);
     expect(second.torrentsNew).toBe(0);
+  });
+
+  it('keeps looking for files on a torrent that first appeared empty (still downloading) until TorBox reports some', async () => {
+    const name = 'Ставка на любовь 3 сезон 1-8 серии';
+
+    // First sighting: listed, but TorBox has no files for it yet.
+    stubTorboxApi({ mylist: [{ id: 3, hash: 'hash-c', name, files: [] }] });
+    expect((await runIngest()).filesUpserted).toBe(0);
+
+    // Still empty next run: still looked at, not treated as final. Files
+    // then arrive inline.
+    stubTorboxApi({
+      mylist: [
+        {
+          id: 3,
+          hash: 'hash-c',
+          name,
+          files: [
+            { id: 30, name: '01.mp4', size: 1_000_000_000 },
+            { id: 31, name: '02.mp4', size: 1_000_000_000 },
+          ],
+        },
+      ],
+    });
+    expect((await runIngest()).filesUpserted).toBe(2);
+
+    // Same recovery when mylist omits `files` and only the per-id call has them.
+    stubTorboxApi({ mylist: [{ id: 6, hash: 'hash-e', name, files: [] }] });
+    await runIngest();
+    stubTorboxApi({
+      mylist: [{ id: 6, hash: 'hash-e', name }],
+      byId: { 6: { id: 6, hash: 'hash-e', name, files: [{ id: 60, name: '01.mp4', size: 1 }] } },
+    });
+    const viaPerId = await runIngest();
+    expect(viaPerId.perIdFetches).toBe(1);
+    expect(viaPerId.filesUpserted).toBe(1);
+
+    // Once files exist the torrent is final again: no further fetches.
+    stubTorboxApi({ mylist: [{ id: 6, hash: 'hash-e', name }] });
+    expect((await runIngest()).perIdFetches).toBe(0);
   });
 
   it('one torrent failing its per-id fetch does not abort the rest of the run', async () => {
@@ -340,14 +380,21 @@ describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
     // Same event also lands in the always-on in-app activity log,
     // independent of Discord being configured at all.
     const activity = await pool.query(
-      `select source, message from activity_log where source = 'torbox'`,
+      `select source, kind, message, data from activity_log where kind = 'auto_mapped'`,
     );
-    expect(activity.rows).toEqual([
-      {
-        source: 'torbox',
-        message: 'Clean Show — S01E01–E02 (2 episodes) processed and added to the library.',
-      },
-    ]);
+    expect(activity.rows).toHaveLength(1);
+    expect(activity.rows[0]).toMatchObject({
+      source: 'ai',
+      kind: 'auto_mapped',
+      message: 'Clean Show — S01E01–E02 (2 episodes) detected by AI and added to the library.',
+      data: { titleName: 'Clean Show', season: 1, episodes: [1, 2], via: 'llm' },
+    });
+    // New torrents from the TorBox fetch get one summary line per run.
+    const fetched = await pool.query(
+      `select message, data from activity_log where kind = 'torrents_fetched'`,
+    );
+    expect(fetched.rows).toHaveLength(1);
+    expect(fetched.rows[0].data.count).toBeGreaterThanOrEqual(1);
   });
 
   it('does not materialise mappings for an auto-proposed rule when the LLM reports itself not confident, even though the title matches an existing show', async () => {
@@ -595,6 +642,49 @@ describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
       `select count(*) from activity_log where source = 'rutracker'`,
     );
     expect(Number(activityAfterSecondRun.rows[0].count)).toBe(5);
+  });
+
+  it('promotes a queued rule once the provider lists its episode after splits', async () => {
+    const title = await pool.query(`insert into titles (name_ru) values ('Шоу') returning id`);
+    const titleId = title.rows[0].id;
+    const seasonOf = (count: number) =>
+      pool.query(
+        `insert into provider_seasons (title_id, season, source, episode_count, episodes, fetched_at)
+         values ($1, 3, 'tmdb', $2, $3, now())
+         on conflict (title_id, season, source) do update set episodes = excluded.episodes`,
+        [
+          titleId,
+          count,
+          JSON.stringify(Array.from({ length: count }, (_, i) => ({ episode: i + 1 }))),
+        ],
+      );
+    await pool.query(
+      `insert into season_splits (title_id, season, episode, parts, separate, source)
+       values ($1, 3, 9, 2, true, 'auto')`,
+      [titleId],
+    );
+    stubTorboxApi({
+      mylist: [
+        { id: 9, hash: 'hash-q', name: 'Шоу 10', files: [{ id: 1, name: '10.mp4', size: 1 }] },
+      ],
+    });
+    await runIngest();
+    const file = await pool.query('select id from files');
+    await pool.query('delete from rules');
+    await pool.query(
+      `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, exceptions, confidence, source, queue_reason, release_numbering)
+       values ('hash-q', $1, 3, 'manual', 'natural', 1, $2, 0.44, 'auto', 'provider_mismatch', true)`,
+      [titleId, JSON.stringify({ [file.rows[0].id]: { season: 3, episode: 10 } })],
+    );
+
+    // Release 10 is provider episode 11, so ten known episodes aren't enough.
+    await seasonOf(10);
+    await runIngest();
+    expect((await pool.query('select * from mappings')).rows).toEqual([]);
+
+    await seasonOf(11);
+    await runIngest();
+    expect((await pool.query('select episode from mappings')).rows).toEqual([{ episode: 11 }]);
   });
 
   it('never learns a split from a feed title alone', async () => {

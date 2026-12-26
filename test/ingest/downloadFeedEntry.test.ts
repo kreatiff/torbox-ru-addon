@@ -6,9 +6,9 @@ import { downloadFeedEntry } from '../../src/ingest/downloadFeedEntry.js';
 import { upsertFiles } from '../../src/db/repositories/filesRepo.js';
 import { rebuildAllMappings } from '../../src/ingest/materialize.js';
 import { runIngest } from '../../src/ingest/pipeline.js';
-import { extractEpisodes } from '../../src/llm/opencodeZen.js';
+import { extractEpisodes } from '../../src/llm/deepseek.js';
 
-vi.mock('../../src/llm/opencodeZen.js', () => ({
+vi.mock('../../src/llm/deepseek.js', () => ({
   extractEpisodes: vi.fn(),
 }));
 
@@ -50,7 +50,9 @@ describe.skipIf(!hasTestDb)('downloadFeedEntry pre-mapping', () => {
   });
 
   it('pre-maps the episode at download time, so a later ingest materialises the mapping with zero LLM calls', async () => {
-    const title = await pool.query(`insert into titles (name_ru) values ('Большой куш') returning id`);
+    const title = await pool.query(
+      `insert into titles (name_ru) values ('Большой куш') returning id`,
+    );
     const titleId = title.rows[0].id as string;
     await pool.query(
       `insert into feed_entries (topic_id, title_id, raw_title, url, last_updated) values
@@ -58,7 +60,11 @@ describe.skipIf(!hasTestDb)('downloadFeedEntry pre-mapping', () => {
       [titleId],
     );
 
-    stubFlareSolverrAndTorBox('magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890ABCDEF12', 555, 'ABCDEF1234567890ABCDEF1234567890ABCDEF12');
+    stubFlareSolverrAndTorBox(
+      'magnet:?xt=urn:btih:ABCDEF1234567890ABCDEF1234567890ABCDEF12',
+      555,
+      'ABCDEF1234567890ABCDEF1234567890ABCDEF12',
+    );
 
     const result = await downloadFeedEntry(1);
     expect(result).toEqual({ ok: true, alreadyDownloaded: false, rawTitle: expect.any(String) });
@@ -109,8 +115,44 @@ describe.skipIf(!hasTestDb)('downloadFeedEntry pre-mapping', () => {
     expect(extractEpisodes).not.toHaveBeenCalled();
   });
 
+  it('pre-maps a multi-episode pack from its first episode, not its last ("1-6 серии" is E01-E06, not E06-E11)', async () => {
+    const title = await pool.query(
+      `insert into titles (name_ru) values ('Ставка на любовь') returning id`,
+    );
+    const titleId = title.rows[0].id as string;
+    await pool.query(
+      `insert into feed_entries (topic_id, title_id, raw_title, url, last_updated) values
+       (20, $1, '[Обновлено] Ставка на любовь 3 сезон 1-6 серии [2026, Реалити, WEBRip, 1080p]', 'https://rutracker.org/forum/viewtopic.php?t=20', now())`,
+      [titleId],
+    );
+    const hash = '1111111111111111111111111111111111111111';
+    stubFlareSolverrAndTorBox(`magnet:?xt=urn:btih:${hash.toUpperCase()}`, 777, hash);
+
+    await downloadFeedEntry(20);
+
+    await upsertFiles(
+      [1, 2, 3, 4, 5, 6].map((n) => ({
+        torrentHash: hash,
+        torboxFileId: n,
+        rawPath: `Stavka.na.lyubov.S03.${String(n).padStart(2, '0')}.mp4`,
+        size: 1_000_000_000,
+        isVideo: true,
+      })),
+    );
+    await rebuildAllMappings();
+
+    const mapping = await pool.query(
+      `select m.season, m.episode from mappings m join files f on f.id = m.file_id
+       where f.torrent_hash = $1 order by m.episode`,
+      [hash],
+    );
+    expect(mapping.rows).toEqual([1, 2, 3, 4, 5, 6].map((episode) => ({ season: 3, episode })));
+  });
+
   it('a real ingest run after pre-mapping still fetches the torrent files (regression: pre-mapped torrents were never fetched)', async () => {
-    const title = await pool.query(`insert into titles (name_ru) values ('Большой куш') returning id`);
+    const title = await pool.query(
+      `insert into titles (name_ru) values ('Большой куш') returning id`,
+    );
     const titleId = title.rows[0].id as string;
     await pool.query(
       `insert into feed_entries (topic_id, title_id, raw_title, url, last_updated) values
@@ -136,10 +178,9 @@ describe.skipIf(!hasTestDb)('downloadFeedEntry pre-mapping', () => {
           );
         }
         if (url.includes('createtorrent')) {
-          return new Response(
-            JSON.stringify({ success: true, data: { torrent_id: 777, hash } }),
-            { status: 200 },
-          );
+          return new Response(JSON.stringify({ success: true, data: { torrent_id: 777, hash } }), {
+            status: 200,
+          });
         }
         if (url.includes('/refresh/')) {
           return new Response(null, { status: 200 });
@@ -206,7 +247,11 @@ describe.skipIf(!hasTestDb)('downloadFeedEntry pre-mapping', () => {
        (2, $1, 'Show [2026, BDRip]', 'https://rutracker.org/forum/viewtopic.php?t=2', now())`,
       [title.rows[0].id],
     );
-    stubFlareSolverrAndTorBox('magnet:?xt=urn:btih:1111111111111111111111111111111111111111', 556, '1111111111111111111111111111111111111111');
+    stubFlareSolverrAndTorBox(
+      'magnet:?xt=urn:btih:1111111111111111111111111111111111111111',
+      556,
+      '1111111111111111111111111111111111111111',
+    );
 
     const result = await downloadFeedEntry(2);
     expect(result.ok).toBe(true);
@@ -220,7 +265,11 @@ describe.skipIf(!hasTestDb)('downloadFeedEntry pre-mapping', () => {
       `insert into feed_entries (topic_id, title_id, raw_title, url, last_updated) values
        (3, null, 'Something 2 сезон: 5 выпуск', 'https://rutracker.org/forum/viewtopic.php?t=3', now())`,
     );
-    stubFlareSolverrAndTorBox('magnet:?xt=urn:btih:2222222222222222222222222222222222222222', 557, '2222222222222222222222222222222222222222');
+    stubFlareSolverrAndTorBox(
+      'magnet:?xt=urn:btih:2222222222222222222222222222222222222222',
+      557,
+      '2222222222222222222222222222222222222222',
+    );
 
     const result = await downloadFeedEntry(3);
     expect(result.ok).toBe(true);

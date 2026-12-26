@@ -25,12 +25,13 @@ async function addEpisodeTorrent(
   episode: number,
   suffix = '',
   overrides: Partial<Rule> = {},
+  addedAt = '2026-01-01',
 ): Promise<Rule> {
   const name = `Ставка на любовь 3 сезон ${episode} выпуск${suffix} [2026, WEBRip]`;
   const hash = `h${episode}${suffix}`;
   await pool.query(
-    `insert into torrents (hash, torbox_id, raw_name_at_ingest, last_seen) values ($1, 1, $2, now())`,
-    [hash, name],
+    `insert into torrents (hash, torbox_id, raw_name_at_ingest, last_seen, added_at) values ($1, 1, $2, now(), $3)`,
+    [hash, name, addedAt],
   );
   await pool.query(
     `insert into files (torrent_hash, torbox_file_id, raw_path, size, is_video) values ($1, 1, 'video.mp4', 1, true)`,
@@ -48,6 +49,7 @@ async function addEpisodeTorrent(
     confidence: 1,
     source: 'auto',
     proposalReason: null,
+    queueReason: null,
     torrentName: name,
     releaseNumbering: true,
     ...overrides,
@@ -88,7 +90,7 @@ describe.skipIf(!hasTestDb)('split episodes (real Postgres)', () => {
     await addEpisodeTorrent(12, ' 1 часть');
     await addEpisodeTorrent(11);
     await addEpisodeTorrent(9, ' 1 часть');
-    expect(await rebuildAllMappings()).toEqual({ rulesProcessed: 4, rulesFailed: 0 });
+    expect(await rebuildAllMappings()).toMatchObject({ rulesProcessed: 4, rulesFailed: 0 });
     const expected = { 'h9 1 часть': 9, h11: 12, 'h12 1 часть': 13, 'h12 2 часть': 14 };
     expect(await mapped()).toEqual(expected);
     await rebuildAllMappings();
@@ -127,6 +129,40 @@ describe.skipIf(!hasTestDb)('split episodes (real Postgres)', () => {
     expect(await recordLearnedSplit(titleId, { ...split, separate: false })).toBe(true);
     expect(await recordLearnedSplit(titleId, split)).toBe(false);
     expect(await recordLearnedSplit(titleId, { ...split, parts: 3 })).toBe(true);
+  });
+
+  it('writes nothing on a second rebuild of a split season', async () => {
+    await addEpisodeTorrent(9, ' 1 часть');
+    await addEpisodeTorrent(9, ' 2 часть');
+    await addEpisodeTorrent(10);
+    await rebuildAllMappings();
+    expect((await rebuildAllMappings()).rulesRewritten).toBe(0);
+  });
+
+  it('lets the newest torrent win a part without dropping the other part', async () => {
+    await replaceSeasonSplits(titleId, 3, [{ episode: 9, parts: 2, separate: false }]);
+    await addEpisodeTorrent(9, ' 1 часть');
+    await addEpisodeTorrent(9, ' 2 часть', {}, '2026-01-02');
+    await addEpisodeTorrent(9, ' 1 часть HD', {}, '2026-01-03');
+    await rebuildAllMappings();
+    expect(await mapped()).toEqual({ 'h9 2 часть': 9, 'h9 1 часть HD': 9 });
+
+    // A newer torrent with the whole episode replaces both parts.
+    await addEpisodeTorrent(9, '', {}, '2026-01-04');
+    await rebuildAllMappings();
+    expect(await mapped()).toEqual({ h9: 9 });
+  });
+
+  it('never shifts a number pinned per file', async () => {
+    await addEpisodeTorrent(9, ' 1 часть');
+    const ten = await addEpisodeTorrent(10);
+    const file = await pool.query(`select id from files where torrent_hash = 'h10'`);
+    await upsertRule({
+      ...ten,
+      exceptions: { [file.rows[0].id]: { season: 3, episode: 10, absolute: true } },
+    });
+    await rebuildAllMappings();
+    expect(await mapped()).toEqual({ 'h9 1 часть': 9, h10: 10 });
   });
 
   it('orders parts that share an episode and tells them apart', async () => {

@@ -40,6 +40,7 @@ export const ruleExceptionSchema = z.union([
     season: z.number().int(),
     episode: z.number().int(),
     part: z.number().int().optional(),
+    absolute: z.literal(true).optional(),
   }),
 ]);
 
@@ -60,6 +61,16 @@ export const ruleRowSchema = z.object({
   confidence: z.number(),
   source: ruleSourceSchema,
   proposal_reason: z.string().nullable().optional(),
+  queue_reason: z
+    .enum([
+      'llm_unavailable',
+      'no_title_match',
+      'incomplete_coverage',
+      'provider_mismatch',
+      'llm_not_confident',
+    ])
+    .nullable()
+    .optional(),
   torrent_name: z.string().nullable().optional(),
   release_numbering: z.boolean(),
   created_at: z.date(),
@@ -144,12 +155,16 @@ export const feedEntryRowSchema = z.object({
 });
 export type FeedEntryRow = z.infer<typeof feedEntryRowSchema>;
 
-export const activityLogSourceSchema = z.enum(['torbox', 'rutracker']);
+// Who did it, not which system it touched: 'ai' = an LLM decision, 'human' =
+// an admin action, 'system' = housekeeping and failures.
+export const activityLogSourceSchema = z.enum(['torbox', 'rutracker', 'ai', 'human', 'system']);
 
 export const activityLogRowSchema = z.object({
   id: z.number().int(),
   source: activityLogSourceSchema,
+  kind: z.string(),
   message: z.string(),
+  data: z.record(z.string(), z.unknown()).nullable(),
   at: z.date(),
 });
 export type ActivityLogRow = z.infer<typeof activityLogRowSchema>;

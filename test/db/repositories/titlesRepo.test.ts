@@ -223,6 +223,27 @@ describe.skipIf(!hasTestDb)('titlesRepo', () => {
       expect(title?.kinopoiskCheckedAt).toBeInstanceOf(Date);
     });
 
+    it('does not overwrite a Kinopoisk poster a human already set in the Library editor', async () => {
+      const inserted = await pool.query(
+        `insert into titles (name_ru, kinopoisk_poster_url)
+         values ('Show', 'https://example.com/mine.jpg') returning id`,
+      );
+      const titleId = inserted.rows[0].id as string;
+
+      await setKinopoiskMetadata(titleId, {
+        kinopoiskId: 326,
+        description: 'Описание',
+        posterUrl: 'https://example.com/fetched.jpg',
+        genres: [],
+        cast: [],
+      });
+
+      const title = await getTitleById(titleId);
+      expect(title?.kinopoiskPosterUrl).toBe('https://example.com/mine.jpg');
+      // Everything else in the backfill still lands.
+      expect(title?.kinopoiskDescription).toBe('Описание');
+    });
+
     it('persists a "checked, nothing found" patch -- checkedAt still gets set so the caller stops retrying', async () => {
       const inserted = await pool.query(
         `insert into titles (name_ru) values ('Show') returning id`,

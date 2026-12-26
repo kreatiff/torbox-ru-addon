@@ -51,6 +51,21 @@ export interface UpsertFeedEntryInput {
  * silently revert it back to NULL/whatever the matcher picks. raw_title is
  * refreshed unconditionally since a `[Обновлено]` re-poll changes the title
  * string itself.
+ *
+ * downloaded_at is cleared when <updated> moves forward. RuTracker releases
+ * that are still airing get new episodes appended to the *same topic*, which
+ * means a new .torrent with a new infohash -- so the torrent we already sent
+ * to TorBox is now a stale revision (1-5 серии while the topic has 1-6). The
+ * Download action is idempotent on downloaded_at, so without this reset it
+ * short-circuits forever and the new episode can never be fetched through
+ * the app. Clearing it re-arms the button (and the Feed tab's unactioned
+ * badge); the new revision then arrives as its own torrent/hash, and the
+ * old one stays held alongside it exactly like the "8 из 13" / "13 из 13"
+ * case in the spec. notified_at is cleared on the same condition so
+ * pollFeed's Discord step (which selects on notified_at is null) pings again
+ * with the updated title and a fresh download link; without it the only
+ * notification is for the very first revision. Strictly-greater, not "differs", so an out-of-order or
+ * repeated poll of the same revision can't re-arm it.
  */
 export async function upsertFeedEntry(input: UpsertFeedEntryInput): Promise<FeedEntryRecord> {
   const result = await pool.query(
@@ -59,6 +74,14 @@ export async function upsertFeedEntry(input: UpsertFeedEntryInput): Promise<Feed
      on conflict (topic_id) do update set
        title_id = coalesce(feed_entries.title_id, excluded.title_id),
        raw_title = excluded.raw_title,
+       downloaded_at = case
+         when excluded.last_updated > feed_entries.last_updated then null
+         else feed_entries.downloaded_at
+       end,
+       notified_at = case
+         when excluded.last_updated > feed_entries.last_updated then null
+         else feed_entries.notified_at
+       end,
        last_updated = excluded.last_updated
      returning *`,
     [input.topicId, input.titleId, input.rawTitle, input.url, input.lastUpdated],
@@ -120,7 +143,10 @@ export async function getFeedEntryByTopicId(topicId: number): Promise<FeedEntryR
  * doesn't reference a real title (FK violation) rather than throwing, so
  * the route can turn either into a clean 404/400.
  */
-export async function setTitleId(topicId: number, titleId: string): Promise<FeedEntryRecord | null> {
+export async function setTitleId(
+  topicId: number,
+  titleId: string,
+): Promise<FeedEntryRecord | null> {
   try {
     const result = await pool.query(
       'update feed_entries set title_id = $1 where topic_id = $2 returning *',
@@ -159,7 +185,10 @@ const MAX_FEED_ENTRIES_LIMIT = 200;
 export async function listFeedEntries(
   options: ListFeedEntriesOptions = {},
 ): Promise<FeedEntryWithTitleName[]> {
-  const limit = Math.min(Math.max(options.limit ?? DEFAULT_FEED_ENTRIES_LIMIT, 1), MAX_FEED_ENTRIES_LIMIT);
+  const limit = Math.min(
+    Math.max(options.limit ?? DEFAULT_FEED_ENTRIES_LIMIT, 1),
+    MAX_FEED_ENTRIES_LIMIT,
+  );
   const offset = Math.max(options.offset ?? 0, 0);
 
   const result = await pool.query(

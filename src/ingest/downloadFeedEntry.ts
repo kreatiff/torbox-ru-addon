@@ -1,14 +1,17 @@
 import { logger } from '../logger.js';
+import { logActivity } from '../db/repositories/activityLogRepo.js';
 import { getFeedEntryByTopicId, markDownloaded } from '../db/repositories/feedEntriesRepo.js';
 import { upsertRule } from '../db/repositories/rulesRepo.js';
 import { upsertTorrent } from '../db/repositories/torrentsRepo.js';
 import { fetchMagnetLink } from '../rutracker/fetchMagnet.js';
-import { parseFeedEntrySeasonEpisode } from '../rutracker/parseFeedEntryEpisode.js';
+import {
+  parseFeedEntrySeasonEpisode,
+  parseFeedEntryRangeStart,
+} from '../rutracker/parseFeedEntryEpisode.js';
 import { addTorrentMagnet } from '../torbox/client.js';
 
 export type DownloadFeedEntryResult =
-  | { ok: true; alreadyDownloaded: boolean; rawTitle: string }
-  | { ok: false; error: string };
+  { ok: true; alreadyDownloaded: boolean; rawTitle: string } | { ok: false; error: string };
 
 const MAGNET_HASH_REGEX = /btih:([a-f0-9]{40})/i;
 
@@ -68,13 +71,15 @@ async function preMapIfPossible(
     logger.warn({ rawTitle }, 'Could not determine torrent hash for pre-mapping; skipping');
     return;
   }
-  const { season, episode, isPack } = parseFeedEntrySeasonEpisode(rawTitle);
+  const { season, episode, part, isPack } = parseFeedEntrySeasonEpisode(rawTitle);
   if (season === null || episode === null) {
     return;
   }
-  if (isPack) {
-    // `episode` is the pack's last one, not where its files start. Numbering
-    // a pack needs its file names, so leave it to the ingest-time proposal.
+  // "9 выпуск 1-2 часть" is a range of parts, not of episodes.
+  const rangeStart = part ? null : parseFeedEntryRangeStart(rawTitle);
+  if (isPack && rangeStart === null) {
+    // "10 из 10 выпуск": a pack whose first episode the title doesn't state.
+    // `episode` is its last one, so leave it to the ingest-time proposal.
     return;
   }
 
@@ -93,12 +98,15 @@ async function preMapIfPossible(
       season,
       numbering: 'sequential',
       sort: 'natural',
-      startEpisode: episode,
+      // The pack's first episode, not the title's last: "1-6 серии" parses as
+      // episode 6, and sequential numbering counts upward from here.
+      startEpisode: rangeStart ?? episode,
       absoluteOffset: null,
       exceptions: {},
       confidence: 1.0,
       source: 'auto',
       proposalReason: 'Pre-mapped at download time from the RuTracker feed entry title',
+      queueReason: null,
       torrentName: rawTitle,
       releaseNumbering: true,
     });
@@ -106,7 +114,10 @@ async function preMapIfPossible(
   } catch (err) {
     // Never fail the download over this -- it's a nice-to-have, and the
     // torrent still gets a normal shot at auto-proposal once ingested.
-    logger.warn({ err, hash, titleId }, 'Failed to pre-map torrent; will fall through to normal ingest');
+    logger.warn(
+      { err, hash, titleId },
+      'Failed to pre-map torrent; will fall through to normal ingest',
+    );
   }
 }
 
@@ -144,8 +155,20 @@ export async function downloadFeedEntry(topicId: number): Promise<DownloadFeedEn
     return { ok: false, error: 'TorBox rejected the magnet link -- see server logs' };
   }
 
-  await preMapIfPossible(magnetResult.magnet, torboxHash, torboxTorrentId, entry.titleId, entry.rawTitle);
+  await preMapIfPossible(
+    magnetResult.magnet,
+    torboxHash,
+    torboxTorrentId,
+    entry.titleId,
+    entry.rawTitle,
+  );
 
   await markDownloaded(topicId);
+  // Logged here rather than in the route so the POST button and the Discord
+  // GET link are both covered.
+  await logActivity('human', `Sent "${entry.rawTitle}" to TorBox from the feed.`, {
+    kind: 'feed_downloaded',
+    data: { topicId, titleId: entry.titleId, rawTitle: entry.rawTitle, hash: torboxHash },
+  });
   return { ok: true, alreadyDownloaded: false, rawTitle: entry.rawTitle };
 }

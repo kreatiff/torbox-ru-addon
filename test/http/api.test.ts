@@ -1,13 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { build } from '../../src/http/server.js';
+import { config } from '../../src/config.js';
 import {
   searchTitles,
   fetchExternalIds,
   fetchSeasonDetails,
   resolveTitleIds,
 } from '../../src/metadata/tmdb.js';
-import { extractEpisodes } from '../../src/llm/opencodeZen.js';
+import { extractEpisodes } from '../../src/llm/deepseek.js';
 import { hasTestDb, truncateAll } from '../db/testDb.js';
 import { pool } from '../../src/db/pool.js';
 import { runIngestDeduped } from '../../src/ingest/pipeline.js';
@@ -20,7 +21,7 @@ vi.mock('../../src/metadata/tmdb.js', () => ({
   resolveTitleIds: vi.fn(),
 }));
 
-vi.mock('../../src/llm/opencodeZen.js', () => ({
+vi.mock('../../src/llm/deepseek.js', () => ({
   extractEpisodes: vi.fn(),
 }));
 
@@ -30,10 +31,14 @@ vi.mock('../../src/ingest/pipeline.js', async (importOriginal) => {
 });
 
 function makeSessionCookie(app: FastifyInstance, email = 'admin@example.com') {
-  const session = (app as FastifyInstance & { createSecureSession: (data: object) => object }).createSecureSession({
+  const session = (
+    app as FastifyInstance & { createSecureSession: (data: object) => object }
+  ).createSecureSession({
     user: { email, name: 'Admin', picture: null },
   });
-  const encoded = (app as FastifyInstance & { encodeSecureSession: (session: object) => string }).encodeSecureSession(session);
+  const encoded = (
+    app as FastifyInstance & { encodeSecureSession: (session: object) => string }
+  ).encodeSecureSession(session);
   // @fastify/cookie serializes the value with URL-encoding for characters
   // such as ';' and '/'. Browsers send the cookie back with that encoding,
   // so tests must match.
@@ -243,6 +248,9 @@ describe.skipIf(!hasTestDb)('GET /api/torrents/:hash (real Postgres)', () => {
         absoluteOffset: null,
         exceptions: {},
         releaseNumbering: false,
+        // The Library's Remap dialog needs this to preview a 'parsed' rule
+        // with the same name the server expands it with.
+        torrentName: null,
         title: {
           id: titleId,
           tmdbId: 42,
@@ -761,9 +769,24 @@ describe.skipIf(!hasTestDb)('GET /api/library (real Postgres)', () => {
     expect(body[0].nameRu).toBe('Show');
     expect(body[0].seasons).toHaveLength(1);
     expect(body[0].seasons[0].mappedEpisodesCount).toBe(1);
-    expect(body[0].seasons[0].episodes).toEqual([{ episode: 1, count: 1, files: ['01.mp4'] }]);
+    expect(body[0].seasons[0].episodes).toEqual([
+      {
+        episode: 1,
+        count: 1,
+        files: ['01.mp4'],
+        sources: [{ path: '01.mp4', ruleId: rule.rows[0].id, part: null }],
+      },
+    ]);
     expect(body[0].seasons[0].rules).toEqual([
-      { id: rule.rows[0].id, torrentHash: 'h1', numbering: 'sequential', source: 'manual' },
+      {
+        id: rule.rows[0].id,
+        torrentHash: 'h1',
+        numbering: 'sequential',
+        source: 'manual',
+        // Manual rules store no torrent_name, so the torrent's own name stands in.
+        torrentName: 'Show S01',
+        episodes: [1],
+      },
     ]);
     await app.close();
   });
@@ -997,6 +1020,247 @@ describe.skipIf(!hasTestDb)('PATCH /api/titles/:id (real Postgres)', () => {
       payload: { imdbId: 'tt1111111' },
     });
     expect(response.statusCode).toBe(409);
+    await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('PUT /api/rules/:id/exceptions (real Postgres)', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function seedRule(opts: { source?: string; confidence?: number; queueReason?: string }) {
+    const title = await pool.query(`insert into titles (name_ru) values ('Show') returning id`);
+    const titleId = title.rows[0].id as string;
+    await pool.query(
+      `insert into torrents (hash, torbox_id, raw_name_at_ingest, last_seen)
+       values ('h1', 1001, 'Show S03', now())`,
+    );
+    const rule = await pool.query(
+      `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, confidence, source, queue_reason)
+       values ('h1', $1, 3, 'sequential', 'natural', 1, $2, $3, $4) returning id`,
+      [titleId, opts.confidence ?? 1.0, opts.source ?? 'auto', opts.queueReason ?? null],
+    );
+    const fileIds: number[] = [];
+    for (const [i, name] of ['a.mp4', 'b.mp4', 'c.mp4'].entries()) {
+      const f = await pool.query(
+        `insert into files (torrent_hash, torbox_file_id, raw_path, size, is_video)
+         values ('h1', $1, $2, 100, true) returning id`,
+        [i + 1, name],
+      );
+      fileIds.push(Number(f.rows[0].id));
+    }
+    return { ruleId: rule.rows[0].id as string, titleId, fileIds };
+  }
+
+  async function put(app: FastifyInstance, ruleId: string, payload: unknown) {
+    return app.inject({
+      method: 'PUT',
+      url: `/api/rules/${ruleId}/exceptions`,
+      headers: { cookie: makeSessionCookie(app), 'content-type': 'application/json' },
+      payload: payload as object,
+    });
+  }
+
+  async function mappingsOf(ruleId: string) {
+    const result = await pool.query(
+      `select f.raw_path, m.season, m.episode from mappings m join files f on f.id = m.file_id
+       where m.rule_id = $1 order by f.raw_path`,
+      [ruleId],
+    );
+    return result.rows;
+  }
+
+  it('remaps one file (incl. into another season) and ignores another without shifting the rest', async () => {
+    const { ruleId, fileIds } = await seedRule({});
+    const [, b, c] = fileIds as [number, number, number];
+    const app = await build();
+
+    const response = await put(app, ruleId, {
+      exceptions: { [String(b)]: 'ignore', [String(c)]: { season: 4, episode: 2 } },
+    });
+    expect(response.statusCode).toBe(200);
+
+    // a is the only file still following the rule, so it takes slot 1: the
+    // ignored and overridden files hold no position.
+    expect(await mappingsOf(ruleId)).toEqual([
+      { raw_path: 'a.mp4', season: 3, episode: 1 },
+      { raw_path: 'c.mp4', season: 4, episode: 2 },
+    ]);
+    await app.close();
+  });
+
+  it('keeps release numbering, but takes a remapped file as already final', async () => {
+    const { ruleId, titleId, fileIds } = await seedRule({});
+    await pool.query('update rules set release_numbering = true, start_episode = 10');
+    await pool.query(
+      `insert into season_splits (title_id, season, episode, parts, separate, source)
+       values ($1, 3, 9, 2, true, 'manual')`,
+      [titleId],
+    );
+    const app = await build();
+    const response = await put(app, ruleId, {
+      exceptions: { [String(fileIds[2])]: { season: 3, episode: 20, absolute: true } },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(await mappingsOf(ruleId)).toEqual([
+      { raw_path: 'a.mp4', season: 3, episode: 11 },
+      { raw_path: 'b.mp4', season: 3, episode: 12 },
+      { raw_path: 'c.mp4', season: 3, episode: 20 },
+    ]);
+    await app.close();
+  });
+
+  it('leaves the rule parameters alone, and commits a still-queued rule as manual', async () => {
+    const { ruleId } = await seedRule({
+      source: 'auto',
+      confidence: 0.44,
+      queueReason: 'llm_not_confident',
+    });
+    const app = await build();
+    const response = await put(app, ruleId, { exceptions: {} });
+    expect(response.statusCode).toBe(200);
+
+    const row = await pool.query(
+      `select numbering, sort, start_episode, season, source, confidence, queue_reason from rules where id = $1`,
+      [ruleId],
+    );
+    expect(row.rows[0]).toEqual({
+      numbering: 'sequential',
+      sort: 'natural',
+      start_episode: 1,
+      season: 3,
+      source: 'manual',
+      confidence: 1,
+      queue_reason: null,
+    });
+    // It was inert while queued; the human edit makes it produce mappings.
+    expect(await mappingsOf(ruleId)).toHaveLength(3);
+    await app.close();
+  });
+
+  it('survives the next full reconciliation (mappings are rebuilt from the rule)', async () => {
+    const { ruleId, fileIds } = await seedRule({});
+    const app = await build();
+    await put(app, ruleId, { exceptions: { [String(fileIds[2])]: { season: 3, episode: 9 } } });
+
+    const { rebuildAllMappings } = await import('../../src/ingest/materialize.js');
+    await rebuildAllMappings();
+
+    expect(await mappingsOf(ruleId)).toEqual([
+      { raw_path: 'a.mp4', season: 3, episode: 1 },
+      { raw_path: 'b.mp4', season: 3, episode: 2 },
+      { raw_path: 'c.mp4', season: 3, episode: 9 },
+    ]);
+    await app.close();
+  });
+
+  it('replaces the whole map, so clearing an override returns the file to the rule', async () => {
+    const { ruleId, fileIds } = await seedRule({});
+    const app = await build();
+    await put(app, ruleId, { exceptions: { [String(fileIds[2])]: 'ignore' } });
+    await put(app, ruleId, { exceptions: {} });
+    expect(await mappingsOf(ruleId)).toHaveLength(3);
+    await app.close();
+  });
+
+  it('400s for a file id that is not a video file of the rule torrent, and changes nothing', async () => {
+    const { ruleId } = await seedRule({});
+    const app = await build();
+    const response = await put(app, ruleId, {
+      exceptions: { '999999': { season: 1, episode: 1 } },
+    });
+    expect(response.statusCode).toBe(400);
+    const row = await pool.query('select exceptions from rules where id = $1', [ruleId]);
+    expect(row.rows[0].exceptions).toEqual({});
+    await app.close();
+  });
+
+  it('rejects a malformed override and 404s for an unknown rule', async () => {
+    const { ruleId, fileIds } = await seedRule({});
+    const app = await build();
+    expect(
+      (await put(app, ruleId, { exceptions: { [String(fileIds[0])]: { season: 1, episode: 0 } } }))
+        .statusCode,
+    ).toBe(400);
+    expect(
+      (await put(app, '00000000-0000-0000-0000-000000000000', { exceptions: {} })).statusCode,
+    ).toBe(404);
+    await app.close();
+  });
+
+  it('requires a session', async () => {
+    const app = await build();
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/rules/00000000-0000-0000-0000-000000000000/exceptions',
+      payload: { exceptions: {} },
+    });
+    expect(response.statusCode).toBe(401);
+    await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('PATCH /api/titles/:id aliases and Kinopoisk poster', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('saves aliases trimmed, de-duplicated and without blanks, plus a Kinopoisk poster', async () => {
+    const inserted = await pool.query(`insert into titles (name_ru) values ('Show') returning id`);
+    const titleId = inserted.rows[0].id as string;
+
+    const app = await build();
+    const response = await app.inject({
+      method: 'PATCH',
+      url: `/api/titles/${titleId}`,
+      headers: { cookie: makeSessionCookie(app), 'content-type': 'application/json' },
+      payload: {
+        aliases: ['  Ставка  ', 'Ставка', '', 'Love Bet'],
+        kinopoiskPosterUrl: ' https://example.com/p.jpg ',
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().title).toMatchObject({
+      aliases: ['Ставка', 'Love Bet'],
+      kinopoiskPosterUrl: 'https://example.com/p.jpg',
+    });
+
+    const library = await app.inject({
+      method: 'GET',
+      url: '/api/library',
+      headers: { cookie: makeSessionCookie(app) },
+    });
+    expect(library.json()[0]).toMatchObject({
+      aliases: ['Ставка', 'Love Bet'],
+      kinopoiskPosterUrl: 'https://example.com/p.jpg',
+    });
+    await app.close();
+  });
+
+  it('clears the Kinopoisk poster with null and leaves aliases alone when omitted', async () => {
+    const inserted = await pool.query(
+      `insert into titles (name_ru, aliases, kinopoisk_poster_url)
+       values ('Show', '{"Alias"}', 'https://example.com/p.jpg') returning id`,
+    );
+    const titleId = inserted.rows[0].id as string;
+
+    const app = await build();
+    const response = await app.inject({
+      method: 'PATCH',
+      url: `/api/titles/${titleId}`,
+      headers: { cookie: makeSessionCookie(app), 'content-type': 'application/json' },
+      payload: { kinopoiskPosterUrl: null },
+    });
+    expect(response.json().title).toMatchObject({ aliases: ['Alias'], kinopoiskPosterUrl: null });
     await app.close();
   });
 });
@@ -1589,4 +1853,148 @@ describe('POST /api/ingest/run', () => {
 
 afterAll(async () => {
   if (hasTestDb) await pool.end();
+});
+
+describe.skipIf(!hasTestDb)('GET /api/activity kinds filter (real Postgres)', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  it('returns kind and data, and narrows by ?kinds=', async () => {
+    await pool.query(
+      `insert into activity_log (source, kind, message, data) values
+        ('ai', 'auto_mapped', 'mapped', '{"season":1,"episodes":[1]}'),
+        ('torbox', 'torrents_fetched', 'fetched', null)`,
+    );
+    const app = await build();
+    const cookie = makeSessionCookie(app);
+    const all = await app.inject({ method: 'GET', url: '/api/activity', headers: { cookie } });
+    expect(all.json()).toHaveLength(2);
+    const filtered = await app.inject({
+      method: 'GET',
+      url: '/api/activity?kinds=auto_mapped',
+      headers: { cookie },
+    });
+    expect(filtered.json()).toMatchObject([
+      { source: 'ai', kind: 'auto_mapped', data: { season: 1, episodes: [1] } },
+    ]);
+    await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('activity logging from admin actions (real Postgres)', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  it('POST /api/torrents/purge-gone logs how many were purged', async () => {
+    await pool.query(
+      `insert into torrents (hash, torbox_id, raw_name_at_ingest, current_name, status, last_seen)
+       values ('h1', 1, 'Gone', 'Gone', 'gone', now())`,
+    );
+    const app = await build();
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/torrents/purge-gone',
+      headers: { cookie: makeSessionCookie(app) },
+    });
+    expect(res.statusCode).toBe(200);
+    const rows = await pool.query(`select source, kind, data from activity_log`);
+    expect(rows.rows).toEqual([{ source: 'human', kind: 'torrents_purged', data: { count: 1 } }]);
+    await app.close();
+  });
+});
+
+describe('Admin API - login redirect for browser navigations', () => {
+  it('sends a logged-out browser navigation to Google login, remembering the URL', async () => {
+    const app = await build();
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/feed/4/download',
+      headers: { accept: 'text/html,application/xhtml+xml' },
+    });
+    expect(response.statusCode).toBe(302);
+    expect(response.headers.location).toBe('/auth/google?next=%2Fapi%2Ffeed%2F4%2Fdownload');
+    await app.close();
+  });
+
+  it('keeps the JSON 401 for fetch calls and for non-GET requests', async () => {
+    const app = await build();
+    const fetchCall = await app.inject({
+      method: 'GET',
+      url: '/api/queue',
+      headers: { accept: 'application/json' },
+    });
+    expect(fetchCall.statusCode).toBe(401);
+    const post = await app.inject({
+      method: 'POST',
+      url: '/api/ingest/run',
+      headers: { accept: 'text/html' },
+    });
+    expect(post.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('/auth/google only remembers same-site paths', async () => {
+    const app = await build();
+    for (const next of ['https://evil.example/x', '//evil.example', '/\\evil.example']) {
+      const res = await app.inject({
+        method: 'GET',
+        url: `/auth/google?next=${encodeURIComponent(next)}`,
+      });
+      expect(res.statusCode).toBe(302);
+      // No session value was stored for a rejected target, so the cookie
+      // carries nothing beyond the OAuth state.
+      const cookie = String(res.headers['set-cookie'] ?? '');
+      expect(cookie).toContain('session=');
+    }
+    await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('GET /api/library duplicate paths (real Postgres)', () => {
+  beforeEach(async () => {
+    await truncateAll();
+  });
+
+  it('tells apart two torrents whose files share a path, by rule', async () => {
+    const title = await pool.query(`insert into titles (name_ru) values ('Show') returning id`);
+    const titleId = title.rows[0].id as string;
+    const ruleIds: string[] = [];
+    for (const [i, hash] of ['ha', 'hb'].entries()) {
+      await pool.query(
+        `insert into torrents (hash, torbox_id, raw_name_at_ingest, last_seen)
+         values ($1, $2, $3, now())`,
+        [hash, 2000 + i, `Show ep ${i}`],
+      );
+      const rule = await pool.query(
+        `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, confidence, source)
+         values ($1, $2, 3, 'sequential', 'natural', 1, 1.0, 'manual') returning id`,
+        [hash, titleId],
+      );
+      ruleIds.push(rule.rows[0].id as string);
+      const file = await pool.query(
+        `insert into files (torrent_hash, torbox_file_id, raw_path, size, is_video)
+         values ($1, 1, 'Show/Season 3/Show - s03e01.mp4', 100, true) returning id`,
+        [hash],
+      );
+      await pool.query(
+        `insert into mappings (file_id, title_id, season, episode, rule_id) values ($1, $2, 3, 1, $3)`,
+        [file.rows[0].id, titleId, rule.rows[0].id],
+      );
+    }
+    const app = await build();
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/library',
+      headers: { cookie: makeSessionCookie(app) },
+    });
+    const ep = res.json()[0].seasons[0].episodes[0];
+    expect(ep.count).toBe(2);
+    const rules = res.json()[0].seasons[0].rules as { torrentName: string; episodes: number[] }[];
+    expect(rules.map((r) => r.torrentName).sort()).toEqual(['Show ep 0', 'Show ep 1']);
+    expect(rules.every((r) => r.episodes.join() === '1')).toBe(true);
+    expect(ep.sources.map((s: { ruleId: string }) => s.ruleId).sort()).toEqual([...ruleIds].sort());
+    await app.close();
+  });
 });

@@ -30,7 +30,7 @@ describe('loadConfig', () => {
         TMDB_API_KEY: '',
         RUTRACKER_FEED_URLS: '',
         TORBOX_WEBHOOK_TOKEN: '',
-        OPENCODE_ZEN_API_KEY: '',
+        DEEPSEEK_API_KEY: '',
       }),
     );
     expect(cfg.discordWebhookUrl).toBeUndefined();
@@ -38,7 +38,7 @@ describe('loadConfig', () => {
     expect(cfg.tmdbApiKey).toBeUndefined();
     expect(cfg.rutrackerFeedUrls).toBeUndefined();
     expect(cfg.torboxWebhookToken).toBeUndefined();
-    expect(cfg.opencodeZenApiKey).toBeUndefined();
+    expect(cfg.deepseekApiKey).toBeUndefined();
   });
 
   it('still rejects an invalid (non-empty) URL for an optional field', () => {

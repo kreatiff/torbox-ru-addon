@@ -72,9 +72,9 @@ services:
       ALLOWED_EMAILS: ${ALLOWED_EMAILS}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       # --- LLM-based auto-proposal ---
-      OPENCODE_ZEN_API_KEY: ${OPENCODE_ZEN_API_KEY:-}
-      OPENCODE_ZEN_MODEL: ${OPENCODE_ZEN_MODEL:-deepseek-v4-flash-free}
-      OPENCODE_ZEN_REQUEST_DELAY_MS: ${OPENCODE_ZEN_REQUEST_DELAY_MS:-1000}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
+      DEEPSEEK_REQUEST_DELAY_MS: ${DEEPSEEK_REQUEST_DELAY_MS:-1000}
       # --- RuTracker feed scraper (docs/rutracker-scraper-plan.md) ---
       RUTRACKER_FEED_URLS: ${RUTRACKER_FEED_URLS:-}
       RUTRACKER_STORE_UNMATCHED: ${RUTRACKER_STORE_UNMATCHED:-false}

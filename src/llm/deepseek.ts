@@ -2,11 +2,13 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
 
-const OPENCODE_ZEN_URL = 'https://opencode.ai/zen/v1/chat/completions';
-// deepseek-v4-flash-free is a reasoning model that emits hidden
-// reasoning_content before its answer -- observed ~35s for even a trivial
-// one-line reply on Zen's free tier, so a tight timeout here fires on
+// DeepSeek's own OpenAI-compatible endpoint (api-docs.deepseek.com), called
+// directly rather than through a reseller. Thinking mode is on by default
+// when the request doesn't say otherwise, and a reasoning model emits hidden
+// reasoning_content before its answer (~35s for even a trivial reply was
+// observed on the previous provider), so a tight timeout here fires on
 // perfectly healthy responses, not just genuinely stuck requests.
+const DEEPSEEK_URL = 'https://api.deepseek.com/chat/completions';
 const REQUEST_TIMEOUT_MS = 90_000;
 
 const chatCompletionSchema = z.object({
@@ -99,15 +101,20 @@ function stripCodeFences(content: string): string {
 }
 
 async function chatComplete(messages: { role: string; content: string }[]): Promise<string> {
-  const response = await fetch(OPENCODE_ZEN_URL, {
+  const response = await fetch(DEEPSEEK_URL, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${config.opencodeZenApiKey}`,
+      Authorization: `Bearer ${config.deepseekApiKey}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: config.opencodeZenModel,
+      model: config.deepseekModel,
       temperature: 0,
+      // JSON mode: the API itself constrains the reply to a JSON object (the
+      // system prompt already asks for JSON and shows the shape, which the
+      // API requires for this to work). It can still hand back blank content
+      // -- the parse-and-retry loop in extractEpisodes covers that.
+      response_format: { type: 'json_object' },
       messages,
     }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -115,36 +122,38 @@ async function chatComplete(messages: { role: string; content: string }[]): Prom
 
   if (!response.ok) {
     const text = await response.text();
-    logger.error({ status: response.status, body: text }, 'OpenCode Zen request failed');
-    throw new Error(`OpenCode Zen returned HTTP ${response.status}: ${text}`);
+    logger.error({ status: response.status, body: text }, 'DeepSeek request failed');
+    throw new Error(`DeepSeek returned HTTP ${response.status}: ${text}`);
   }
 
   let body: unknown;
   try {
     body = await response.json();
   } catch {
-    logger.error({ status: response.status }, 'OpenCode Zen response was not valid JSON');
-    throw new Error(`OpenCode Zen returned a non-JSON response (HTTP ${response.status})`);
+    logger.error({ status: response.status }, 'DeepSeek response was not valid JSON');
+    throw new Error(`DeepSeek returned a non-JSON response (HTTP ${response.status})`);
   }
 
   const parsed = chatCompletionSchema.parse(body);
   const content = parsed.choices[0]?.message.content;
   if (content === undefined) {
-    throw new Error('OpenCode Zen response had no choices');
+    throw new Error('DeepSeek response had no choices');
   }
   return content;
 }
 
 function buildUserPrompt(torrentName: string, files: LlmExtractionFileInput[]): string {
   const fileLines = files
-    .map((f) => `- fileId ${f.fileId}: ${f.path}${f.size !== undefined ? ` (${f.size} bytes)` : ''}`)
+    .map(
+      (f) => `- fileId ${f.fileId}: ${f.path}${f.size !== undefined ? ` (${f.size} bytes)` : ''}`,
+    )
     .join('\n');
   return `Torrent name: ${torrentName}\n\nVideo files:\n${fileLines}`;
 }
 
 /**
  * Extracts {title, season, per-file episode} from a torrent name + file list via
- * OpenCode Zen. Returns null (with a warn log) when no API key is configured, matching
+ * DeepSeek. Returns null (with a warn log) when no API key is configured, matching
  * TMDB's searchTitles graceful-degradation pattern -- the caller treats that the same as
  * a failed title match (queued for manual review).
  */
@@ -152,8 +161,8 @@ export async function extractEpisodes(
   torrentName: string,
   files: LlmExtractionFileInput[],
 ): Promise<LlmExtraction | null> {
-  if (!config.opencodeZenApiKey) {
-    logger.warn('OPENCODE_ZEN_API_KEY not configured. Skipping LLM extraction.');
+  if (!config.deepseekApiKey) {
+    logger.warn('DEEPSEEK_API_KEY not configured. Skipping LLM extraction.');
     return null;
   }
 
@@ -169,17 +178,21 @@ export async function extractEpisodes(
       return extractionSchema.parse(json);
     } catch (err) {
       if (attempt === 1) {
-        logger.error({ err, content }, 'OpenCode Zen did not return valid extraction JSON after retry');
-        throw new Error('OpenCode Zen did not return valid extraction JSON', { cause: err });
+        logger.error({ err, content }, 'DeepSeek did not return valid extraction JSON after retry');
+        throw new Error('DeepSeek did not return valid extraction JSON', { cause: err });
       }
-      logger.warn({ content }, 'OpenCode Zen response was not valid JSON, retrying once');
+      logger.warn({ content }, 'DeepSeek response was not valid JSON, retrying once');
       messages.push(
         { role: 'assistant', content },
-        { role: 'user', content: 'That was not a valid JSON object matching the required shape. Reply with ONLY the JSON object.' },
+        {
+          role: 'user',
+          content:
+            'That was not a valid JSON object matching the required shape. Reply with ONLY the JSON object.',
+        },
       );
       content = await chatComplete(messages);
     }
   }
   // Unreachable: the loop above always returns or throws.
-  throw new Error('OpenCode Zen extraction failed');
+  throw new Error('DeepSeek extraction failed');
 }

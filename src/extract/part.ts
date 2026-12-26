@@ -52,10 +52,7 @@ const PATTERNS = [
 // "09.1 выпуск" / "9-2 выпуск" / "09 выпуск.2". The dotted form is ambiguous
 // with "season.episode" and the dashed one with a range, hence the guards in
 // parseEpisodePart.
-const COMPACT_BEFORE = new RegExp(
-  `(?<![\\d.-])${NUMBER}[.-](\\d)\\s*(?:${pureEpisodeWords})`,
-  'i',
-);
+const COMPACT_BEFORE = new RegExp(`(?<![\\d.-])${NUMBER}[.-](\\d)\\s*(?:${pureEpisodeWords})`, 'i');
 const COMPACT_AFTER = new RegExp(
   `(?<!\\d)${NUMBER}\\s*(?:${pureEpisodeWords})\\.(\\d)(?=\\.(?:__QUALITY__|[a-z0-9]{2,4})$|\\s*$)`,
   'i',

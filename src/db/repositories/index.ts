@@ -7,5 +7,4 @@ export * from './playLogRepo.js';
 export * from './providerSeasonsRepo.js';
 export * from './feedEntriesRepo.js';
 export * from './activityLogRepo.js';
-
 export * from './seasonSplitsRepo.js';

@@ -33,7 +33,8 @@ function expandByMode(rule: Rule, files: RuleFile[]): Mapping[] {
 function isAlreadyShifted(rule: Rule, files: RuleFile[]): boolean {
   return files.some((file) => {
     const exception = rule.exceptions[String(file.id)];
-    if (!exception || exception === 'ignore' || exception.part !== undefined) return false;
+    if (!exception || exception === 'ignore' || exception.absolute) return false;
+    if (exception.part !== undefined) return false;
     const stated = detectFilePart(
       file.path,
       exception.season,
@@ -67,15 +68,16 @@ export function toReleaseEntries(rule: Rule, files: RuleFile[]): ReleaseEntry[] 
     if (exception === undefined) {
       normalFiles.push(file);
     } else if (exception !== 'ignore') {
+      const shifts = releaseNumbered && !exception.absolute;
       entries.push({
         fileId: file.id,
         season: exception.season,
         episode: exception.episode,
-        part: releaseNumbered
+        part: shifts
           ? (exception.part ?? partOf(file.path, exception.season, exception.episode))
           : null,
         offset: 0,
-        absolute: !releaseNumbered,
+        absolute: !shifts,
       });
     }
     // 'ignore' produces no mapping, and is excluded from the position count

@@ -9,8 +9,6 @@ import {
   updateTitle,
   listTitlesWithSeasons,
   upsertRule,
-  upsertProviderSeason,
-  getProviderSeason,
   getRuleById,
   deleteRule,
   getTorrentByHash,
@@ -23,16 +21,14 @@ import {
   replaceSeasonSplits,
   deleteTorrent,
   deleteGoneTorrents,
-  listRecentActivity,
+  listActivity,
+  logActivity,
 } from '../../../db/repositories/index.js';
+import { formatEpisodeRange } from '../../../notify/discord.js';
 import { toConflictError } from '../../../db/errors.js';
-import {
-  searchTitles,
-  fetchExternalIds,
-  fetchSeasonDetails,
-  resolveTitleIds,
-} from '../../../metadata/tmdb.js';
-import { runIngestDeduped, resolveTitleMatch } from '../../../ingest/pipeline.js';
+import { searchTitles, fetchExternalIds, resolveTitleIds } from '../../../metadata/tmdb.js';
+import { getOrRefreshProviderSeason } from '../../../metadata/providerSeasonCache.js';
+import { runIngestDeduped, pollFeedDeduped, resolveTitleMatch } from '../../../ingest/pipeline.js';
 import { rebuildMappingsForRule, rebuildMappingsForTitle } from '../../../ingest/materialize.js';
 import { downloadFeedEntry } from '../../../ingest/downloadFeedEntry.js';
 import { parseFeedEntrySeasonEpisode } from '../../../rutracker/index.js';
@@ -40,11 +36,16 @@ import { naturalCompare } from '../../../extract/naturalSort.js';
 import { toProviderEpisode } from '../../../resolve/splits.js';
 import { MEDIUM_SCORE_THRESHOLD } from '../../../resolve/confidence.js';
 import { proposeRule } from '../../../resolve/proposeRule.js';
-import { extractEpisodes } from '../../../llm/opencodeZen.js';
+import { extractEpisodes } from '../../../llm/deepseek.js';
 import { findNonRussianTitles, deleteTitleWithRules } from '../../../library/nonRussianAudit.js';
 
 const activityQuerySchema = z.object({
   limit: z.coerce.number().int().positive().optional(),
+  // Comma-separated, e.g. ?kinds=auto_mapped,queued_for_review
+  kinds: z
+    .string()
+    .optional()
+    .transform((v) => (v ? v.split(',').filter(Boolean) : undefined)),
 });
 
 const feedQuerySchema = z.object({
@@ -68,6 +69,7 @@ const saveRuleBodySchema = z.object({
           season: z.number().int(),
           episode: z.number().int(),
           part: z.number().int().min(1).max(9).optional(),
+          absolute: z.literal(true).optional(),
         }),
       ]),
     )
@@ -107,6 +109,23 @@ const seasonSplitsBodySchema = z.object({
     .refine((s) => new Set(s.map((x) => x.episode)).size === s.length, 'duplicate episode'),
 });
 
+// Body for PUT /rules/:id/exceptions. Season 0 is allowed (Stremio/TMDB
+// "Specials"); episodes are 1-based.
+const exceptionsBodySchema = z.object({
+  exceptions: z.record(
+    z.string().regex(/^\d+$/, 'exception keys must be file ids'),
+    z.union([
+      z.literal('ignore'),
+      z.object({
+        season: z.number().int().min(0),
+        episode: z.number().int().min(1),
+        part: z.number().int().min(1).max(9).optional(),
+        absolute: z.literal(true).optional(),
+      }),
+    ]),
+  ),
+});
+
 // Body for POST /titles and PATCH /titles/:id -- manual Library entry, kept
 // separate from saveRuleBodySchema's nested `title` since it stands alone
 // (no torrent/rule attached) and every field but nameRu is independently
@@ -121,8 +140,17 @@ const createTitleBodySchema = z.object({
   tvdbId: z.number().int().optional().nullable(),
 });
 
+// Alternative names the feed matcher and torrent-name resolver also accept for
+// this show (findTitleByCleanedName / matchEntries read `aliases`). Trimmed,
+// blank-dropped and de-duplicated here rather than trusted from the client.
+function normaliseAliases(aliases: string[]): string[] {
+  return [...new Set(aliases.map((a) => a.trim()).filter((a) => a.length > 0))];
+}
+
 const updateTitleBodySchema = z.object({
   nameRu: z.string().min(1).optional(),
+  aliases: z.array(z.string()).optional(),
+  kinopoiskPosterUrl: z.string().optional().nullable(),
   nameEn: z.string().optional().nullable(),
   year: z.number().int().optional().nullable(),
   posterUrl: z.string().optional().nullable(),
@@ -270,7 +298,9 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     // fresh rules for not-yet-mapped torrents from the Queue.
     const rulesResult = await pool.query(
       `select r.id, r.season, r.numbering, r.sort, r.start_episode, r.absolute_offset, r.exceptions,
-              r.release_numbering, t.id as title_id, t.tmdb_id, t.imdb_id, t.tvdb_id, t.name_ru, t.name_en, t.year, t.poster_url
+              r.release_numbering,
+              r.torrent_name,
+              t.id as title_id, t.tmdb_id, t.imdb_id, t.tvdb_id, t.name_ru, t.name_en, t.year, t.poster_url
        from rules r
        join titles t on t.id = r.title_id
        where r.torrent_hash = $1
@@ -286,6 +316,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
       absoluteOffset: row.absolute_offset,
       exceptions: row.exceptions,
       releaseNumbering: row.release_numbering,
+      torrentName: row.torrent_name ?? null,
       title: {
         id: row.title_id,
         tmdbId: row.tmdb_id,
@@ -323,12 +354,26 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     await deleteTorrent(hash);
+    await logActivity('human', `Removed gone torrent "${torrent.rawNameAtIngest}".`, {
+      kind: 'torrents_purged',
+      data: { count: 1, hash },
+    });
     return { success: true };
   });
 
   // POST /api/torrents/purge-gone - Bulk-delete every gone torrent.
   app.post('/torrents/purge-gone', async (_request, _reply) => {
     const deletedCount = await deleteGoneTorrents();
+    if (deletedCount > 0) {
+      await logActivity(
+        'human',
+        `Purged ${deletedCount} gone torrent${deletedCount === 1 ? '' : 's'}.`,
+        {
+          kind: 'torrents_purged',
+          data: { count: deletedCount },
+        },
+      );
+    }
     return { success: true, deletedCount };
   });
 
@@ -363,7 +408,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(502).send({ error: 'LLM extraction failed -- see server logs' });
     }
     if (!llm) {
-      return reply.code(400).send({ error: 'OPENCODE_ZEN_API_KEY is not configured' });
+      return reply.code(400).send({ error: 'DEEPSEEK_API_KEY is not configured' });
     }
 
     const resolution = await resolveTitleMatch(llm);
@@ -501,7 +546,14 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     try {
-      const title = await updateTitle(id, body);
+      const title = await updateTitle(id, {
+        ...body,
+        aliases: body.aliases === undefined ? undefined : normaliseAliases(body.aliases),
+        kinopoiskPosterUrl:
+          body.kinopoiskPosterUrl === undefined
+            ? undefined
+            : body.kinopoiskPosterUrl?.trim() || null,
+      });
       return { success: true, title };
     } catch (err) {
       const conflict = toConflictError(err);
@@ -614,25 +666,19 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     // Cache TMDB season details if TMDB ID is available -- check the cache
-    // first (§5.4: "cache aggressively... these change rarely"). Without
-    // this, every rule saved against the same show+season re-fetches
-    // identical data live from TMDB, e.g. once per torrent for a
-    // one-torrent-per-episode show.
+    // first (self-healing: see providerSeasonCache.ts). Without this, every
+    // rule saved against the same show+season re-fetches identical data live
+    // from TMDB, e.g. once per torrent for a one-torrent-per-episode show;
+    // the episode numbers a human just assigned via `exceptions` are passed
+    // through so a cache that predates this episode gets refreshed rather
+    // than left stale.
     if (body.title?.tmdbId) {
+      const requiredEpisodes = Object.values(body.exceptions)
+        .filter((e): e is { season: number; episode: number } => e !== 'ignore')
+        .filter((e) => e.season === body.season)
+        .map((e) => e.episode);
       try {
-        const cached = await getProviderSeason(titleId, body.season, 'tmdb');
-        if (!cached) {
-          const episodes = await fetchSeasonDetails(body.title.tmdbId, body.season);
-          if (episodes.length > 0) {
-            await upsertProviderSeason({
-              title_id: titleId,
-              season: body.season,
-              source: 'tmdb',
-              episode_count: episodes.length,
-              episodes: episodes,
-            });
-          }
-        }
+        await getOrRefreshProviderSeason(titleId, body.title.tmdbId, body.season, requiredEpisodes);
       } catch (err) {
         app.log.warn(
           { err, tmdbId: body.title.tmdbId, season: body.season },
@@ -672,6 +718,9 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
       confidence: 1.0, // Manual rules are 100% confident
       source: 'manual',
       proposalReason: null,
+      // A human accepting or editing a rule takes it out of the Queue, so
+      // whatever reason it was held for no longer applies.
+      queueReason: null,
       torrentName: torrentName ?? null,
       releaseNumbering: body.releaseNumbering,
     });
@@ -682,7 +731,29 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     // clearly and let the rule get picked up by the next full ingest's
     // rebuildAllMappings(), which already tolerates per-rule failures.
     try {
-      await rebuildMappingsForRule(rule.id);
+      const mappings = await rebuildMappingsForRule(rule.id);
+      const title = await getTitleById(titleId);
+      const titleName = title?.nameRu ?? 'Unknown show';
+      const bySeason = new Map<number, number[]>();
+      for (const m of mappings)
+        bySeason.set(m.season, [...(bySeason.get(m.season) ?? []), m.episode]);
+      if (bySeason.size === 0) {
+        await logActivity('human', `Saved rule for ${titleName} (no episodes mapped).`, {
+          kind: 'rule_saved',
+          data: { titleId, titleName, hash: body.torrentHash, season: body.season, episodes: [] },
+        });
+      }
+      for (const [season, eps] of bySeason) {
+        const episodes = [...new Set(eps)].sort((a, b) => a - b);
+        await logActivity(
+          'human',
+          `You mapped ${titleName} — ${formatEpisodeRange(season, episodes)}.`,
+          {
+            kind: 'rule_saved',
+            data: { titleId, titleName, hash: body.torrentHash, season, episodes },
+          },
+        );
+      }
     } catch (err) {
       app.log.error({ err, ruleId: rule.id }, 'Failed to rebuild mappings for saved rule');
       return reply.code(207).send({
@@ -719,6 +790,78 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     return { success: true };
   });
 
+  // PUT /api/rules/:id/exceptions - Replace one rule's per-file overrides,
+  // i.e. "this file is really S03E08", "this one is episode 2 of season 4",
+  // "ignore this one". The Library's Remap dialog sends the full desired map
+  // (not a delta), computed from the exceptions it loaded, so a concurrent
+  // edit in another tab is last-write-wins on the whole map rather than a
+  // silent merge. Only `exceptions` changes: numbering/sort/start/offset stay
+  // exactly as they were, which is the point -- the files not listed here keep
+  // following the rule, and (per expandRule) an overridden file doesn't take
+  // a position slot, so remapping one file never shifts the others.
+  //
+  // A human edit takes the rule out of the Queue and makes it authoritative,
+  // same as POST /rules: source 'manual', confidence 1, queue_reason cleared.
+  // Without that, remapping a still-queued (inert) auto rule would save
+  // successfully and change nothing visible.
+  app.put('/rules/:id/exceptions', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = exceptionsBodySchema.parse(request.body);
+
+    const rule = await getRuleById(id);
+    if (!rule) {
+      return reply.code(404).send({ success: false, error: 'Rule not found' });
+    }
+
+    // Every override must name a video file of *this rule's* torrent. An id
+    // from another torrent would otherwise materialise a mapping to a file
+    // this rule has no business owning (expandRule only looks exceptions up
+    // for the files it's given, so it would be silently inert -- better to
+    // refuse than to store something that does nothing).
+    const files = await listVideoFilesForTorrent(rule.torrentHash);
+    const validIds = new Set(files.map((f) => String(f.id)));
+    const unknown = Object.keys(body.exceptions).filter((fileId) => !validIds.has(fileId));
+    if (unknown.length > 0) {
+      return reply.code(400).send({
+        success: false,
+        error: `Not video files of this rule's torrent: ${unknown.join(', ')}`,
+      });
+    }
+
+    const saved = await upsertRule({
+      torrentHash: rule.torrentHash,
+      titleId: rule.titleId,
+      season: rule.season,
+      numbering: rule.numbering,
+      sort: rule.sort,
+      startEpisode: rule.startEpisode,
+      absoluteOffset: rule.absoluteOffset,
+      exceptions: body.exceptions,
+      confidence: 1.0,
+      source: 'manual',
+      proposalReason: rule.proposalReason,
+      queueReason: null,
+      torrentName: rule.torrentName,
+      releaseNumbering: rule.releaseNumbering,
+    });
+
+    // Same partial-failure contract as POST /rules: the rule is committed, and
+    // the next ingest's rebuildAllMappings() will reconcile it even if this
+    // immediate rebuild fails.
+    try {
+      await rebuildMappingsForRule(saved.id);
+    } catch (err) {
+      app.log.error({ err, ruleId: saved.id }, 'Failed to rebuild mappings after remap');
+      return reply.code(207).send({
+        success: true,
+        rule: saved,
+        warning: 'Overrides saved, but rebuilding the mappings failed -- check server logs.',
+      });
+    }
+
+    return { success: true, rule: saved };
+  });
+
   // GET /api/library - Grouped titles + seasons + episode coverage grid
   app.get('/library', async (_request, _reply) => {
     const titles = await listTitlesWithSeasons();
@@ -730,7 +873,8 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
           t.seasons.map(async (s) => {
             // Find all mappings for this show & season
             const mappingsResult = await pool.query(
-              `select m.episode, count(m.file_id) as file_count, json_agg(f.raw_path) as files
+              `select m.episode, count(m.file_id) as file_count, json_agg(f.raw_path) as files,
+                      json_agg(json_build_object('path', f.raw_path, 'ruleId', m.rule_id, 'part', m.part)) as sources
                from mappings m
                join files f on f.id = m.file_id
                where m.title_id = $1 and m.season = $2
@@ -743,11 +887,28 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
               episode: parseInt(row.episode, 10),
               count: parseInt(row.file_count, 10),
               files: row.files,
+              // Which rule put each file here. When two torrents carry
+              // identically named files, the path alone cannot say which
+              // mapping is which, and that is exactly the case a human needs
+              // to untangle.
+              sources: row.sources as { path: string; ruleId: string; part: number | null }[],
             }));
 
-            // Query all rules for this title + season across all torrents
+            // All rules for this title + season, with what a human needs to
+            // tell them apart: the torrent's real name (manual rules store no
+            // torrent_name, which left rows reading "Torrent 1fcb8768") and
+            // the episodes each rule actually produces mappings for.
             const rulesResult = await pool.query(
-              'select * from rules where title_id = $1 and season = $2',
+              `select r.*, t.raw_name_at_ingest,
+                      coalesce((
+                        select array_agg(distinct m.episode order by m.episode)
+                        from mappings m
+                        where m.rule_id = r.id and m.title_id = r.title_id and m.season = r.season
+                      ), '{}') as episodes
+               from rules r
+               left join torrents t on t.hash = r.torrent_hash
+               where r.title_id = $1 and r.season = $2
+               order by r.created_at`,
               [t.id, s.seasonNumber],
             );
 
@@ -764,6 +925,8 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
                 torrentHash: r.torrent_hash,
                 numbering: r.numbering,
                 source: r.source,
+                torrentName: r.torrent_name ?? r.raw_name_at_ingest ?? null,
+                episodes: (r.episodes as number[]).map(Number),
               })),
             };
           }),
@@ -775,6 +938,8 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
           nameEn: t.nameEn,
           year: t.year,
           posterUrl: t.posterUrl,
+          kinopoiskPosterUrl: t.kinopoiskPosterUrl,
+          aliases: t.aliases,
           imdbId: t.imdbId,
           tmdbId: t.tmdbId,
           tvdbId: t.tvdbId,
@@ -861,8 +1026,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     if (!parsed.success) {
       return reply.code(400).send({ error: 'limit must be a positive integer' });
     }
-    const entries = await listRecentActivity(parsed.data.limit);
-    return entries;
+    return listActivity({ limit: parsed.data.limit, kinds: parsed.data.kinds });
   });
 
   // GET /api/feed - RuTracker feed entries matched against the library
@@ -1011,5 +1175,20 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     });
 
     return { success: true, message: 'Ingest run triggered in background' };
+  });
+
+  // POST /api/feed/refresh - Poll the RuTracker feed only, without paying
+  // for a full ingest run (TorBox mylist + LLM extraction). Awaited rather
+  // than backgrounded like /ingest/run: a single Atom feed fetch + match +
+  // upsert is fast enough to return synchronously, so the Feed tab's
+  // "Refresh Feed" button can show the result immediately.
+  app.post('/feed/refresh', async (_request, reply) => {
+    try {
+      const result = await pollFeedDeduped();
+      return { success: true, ...result };
+    } catch (err) {
+      app.log.error({ err }, 'Manual feed refresh failed');
+      return reply.code(502).send({ success: false, error: 'Failed to refresh RuTracker feed' });
+    }
   });
 }

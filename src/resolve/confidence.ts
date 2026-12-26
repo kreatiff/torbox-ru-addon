@@ -5,7 +5,7 @@ import type { SeasonSplit } from './splits.js';
 // (source: 'auto' and confidence below this). Previously also the boundary
 // between the regex cascade's 'medium' and 'queue' tiers; that scoring
 // engine is gone (replaced by LLM-based auto-proposal, see
-// src/llm/opencodeZen.ts and src/resolve/proposeRule.ts) but the floor
+// src/llm/deepseek.ts and src/resolve/proposeRule.ts) but the floor
 // itself is still load-bearing for the three call sites above.
 export const MEDIUM_SCORE_THRESHOLD = 0.45;
 

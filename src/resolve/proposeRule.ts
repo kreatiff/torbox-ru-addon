@@ -1,6 +1,6 @@
-import type { RuleException, RuleProposal } from './types.js';
+import type { QueueReason, RuleException, RuleProposal } from './types.js';
 import { MEDIUM_SCORE_THRESHOLD, type TitleMatch } from './confidence.js';
-import type { LlmExtraction } from '../llm/opencodeZen.js';
+import type { LlmExtraction } from '../llm/deepseek.js';
 import { expandRule, toReleaseEntries } from './expandRule.js';
 import { learnSplits, mergeSplits } from './splits.js';
 
@@ -23,7 +23,7 @@ export interface RuleProposalResult {
   tier: ProposalTier;
 }
 
-const COMMIT_CONFIDENCE = 0.9;
+export const COMMIT_CONFIDENCE = 0.9;
 const QUEUE_CONFIDENCE = MEDIUM_SCORE_THRESHOLD - 0.01;
 
 /**
@@ -51,9 +51,7 @@ function buildExceptions(
     }
     const { episode, part } = extracted;
     exceptions[String(file.id)] =
-      episode === null
-        ? 'ignore'
-        : { season: llm.season, episode, ...(part ? { part } : {}) };
+      episode === null ? 'ignore' : { season: llm.season, episode, ...(part ? { part } : {}) };
   }
   return { exceptions, allCovered };
 }
@@ -123,7 +121,9 @@ export function proposeRule(
         exceptions: {},
         confidence: 0,
         source: 'auto',
-        proposalReason: 'Queued: LLM extraction unavailable (no API key configured, or the call failed).',
+        proposalReason:
+          'Queued: LLM extraction unavailable (no API key configured, or the call failed).',
+        queueReason: 'llm_unavailable',
         torrentName: torrent.rawNameAtIngest,
         releaseNumbering: true,
       },
@@ -145,6 +145,7 @@ export function proposeRule(
     confidence: QUEUE_CONFIDENCE,
     source: 'auto',
     proposalReason: null,
+    queueReason: null,
     torrentName: torrent.rawNameAtIngest,
     // The LLM is told to report the release's own numbers.
     releaseNumbering: true,
@@ -153,21 +154,30 @@ export function proposeRule(
 
   let tier: ProposalTier;
   let proposalReason: string;
+  // Paired with proposalReason in every branch rather than derived from it
+  // afterwards: the prose is free to be reworded for whoever reads the Queue,
+  // the enum is what code selects on. See QueueReason in ./types.ts.
+  let queueReason: QueueReason | null;
 
   if (titleId === null) {
     tier = 'queue';
+    queueReason = 'no_title_match';
     proposalReason = `Queued: no confident title match for "${llm.title}".`;
   } else if (!allCovered) {
     tier = 'queue';
+    queueReason = 'incomplete_coverage';
     proposalReason = 'Queued: LLM extraction did not cover every video file.';
   } else if (!withinProvider) {
     tier = 'queue';
+    queueReason = 'provider_mismatch';
     proposalReason = `Queued: LLM-assigned episode numbers fall outside the known season ${llm.season} episode list.`;
   } else if (!llm.confident) {
     tier = 'queue';
+    queueReason = 'llm_not_confident';
     proposalReason = `Queued: ${llm.reasoning}`;
   } else {
     tier = 'commit';
+    queueReason = null;
     proposalReason = llm.reasoning;
   }
 
@@ -175,6 +185,7 @@ export function proposeRule(
     ...base,
     confidence: tier === 'commit' ? COMMIT_CONFIDENCE : QUEUE_CONFIDENCE,
     proposalReason,
+    queueReason,
   };
 
   return { proposal, tier };
