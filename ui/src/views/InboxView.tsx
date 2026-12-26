@@ -32,7 +32,7 @@ import {
   type InboxItem,
   type TorrentInboxItem,
 } from '../inbox.js';
-import { highlightHomoglyphs } from '../lib/format.js';
+import { formatPart, highlightHomoglyphs } from '../lib/format.js';
 import { EmptyState, LoadingState } from '../components/states.js';
 import { LabellerView } from './LabellerView.js';
 
@@ -351,6 +351,7 @@ function InboxRow({
           <span className="badge neutral">
             S{String(item.feed.season).padStart(2, '0')}E
             {String(item.feed.episode).padStart(2, '0')}
+            {formatPart(item.feed.part)}
           </span>
         )}
       </>
@@ -443,7 +444,7 @@ function FeedDetail({
                 <h3>{f.titleName}</h3>
                 <p>
                   {f.season !== null && f.episode !== null
-                    ? `Season ${f.season}, episode ${f.episode}`
+                    ? `Season ${f.season}, episode ${f.episode}${formatPart(f.part)}`
                     : 'Episode not detected from the title'}
                 </p>
                 <p className="show-card-why">

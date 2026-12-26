@@ -1,4 +1,4 @@
-import type { LibraryItem, LibrarySeason } from './types.js';
+import type { LibraryEpisode, LibraryItem, LibrarySeason } from './types.js';
 
 // The Library page answers two questions: "which shows do I have, and are
 // they complete?" and, inside a show, "which episodes are missing or
@@ -11,7 +11,7 @@ export interface EpisodeCell {
   episode: number;
   state: EpisodeState;
   files: string[];
-  sources: { path: string; ruleId: string }[];
+  sources: LibraryEpisode['sources'];
 }
 
 export interface SeasonSummary {
@@ -39,6 +39,13 @@ export interface ShowSummary {
   status: ShowStatus;
 }
 
+// Part 1 and part 2 of a split episode can share one number without being a
+// problem; two files are only doubled when they hold the same thing.
+function hasCompetingFiles(episode: LibraryEpisode): boolean {
+  const parts = episode.sources.map((s) => s.part);
+  return parts.length > 1 && (parts.includes(null) || new Set(parts).size < parts.length);
+}
+
 export function summariseSeason(season: LibrarySeason): SeasonSummary {
   const byEpisode = new Map(season.episodes.map((e) => [e.episode, e]));
   const total = season.totalEpisodesCount;
@@ -59,7 +66,7 @@ export function summariseSeason(season: LibrarySeason): SeasonSummary {
       continue;
     }
     let state: EpisodeState = 'mapped';
-    if (hit.count > 1) {
+    if (hasCompetingFiles(hit)) {
       state = 'duplicate';
       duplicates.push(ep);
     } else if (total !== null && ep > total) {

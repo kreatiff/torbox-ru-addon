@@ -64,6 +64,11 @@ pure function that turns one into the other. The addon routes
   keep *checking* everything: `downloadFeedEntry.ts` pre-creates rules before
   their torrent has any files, and this sweep is what turns them into
   mappings once the files land. Don't make it event-driven.
+- **Rules can hold the release's episode numbers, not TMDB's.** When
+  `releaseNumbering` is true, `expandRule` shifts them using `season_splits`
+  ("9 выпуск 1 часть" / "2 часть" are two TMDB episodes). Never compare a
+  rule's stored numbers with TMDB directly; expand it with the title's splits.
+  Splits are learned from Library torrents only, never from feed titles.
 - **`provider_seasons` must keep self-healing.** It caches TMDB season data,
   but a season still airing gains episodes; `getOrRefreshProviderSeason`
   re-fetches when the cache doesn't cover the episode being checked. Caching

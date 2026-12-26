@@ -4,6 +4,7 @@ import { AlertTriangle, X } from 'lucide-react';
 import { apiFetch } from '../api.js';
 import { expandRule } from '../../../src/resolve/expandRule.ts';
 import type { Mapping, Rule, RuleException, RuleFile } from '../../../src/resolve/types.ts';
+import type { SeasonSplit } from '../../../src/resolve/splits.ts';
 import type { SaveExceptionsResponse, TorrentDetails } from '../types.js';
 import { highlightHomoglyphs } from '../lib/format.js';
 import { LoadingState } from '../components/states.js';
@@ -37,6 +38,11 @@ function modeOf(value: RuleException | undefined): OverrideMode {
 
 function formatSE(season: number, episode: number): string {
   return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
+}
+
+// Different parts of a split episode may share a number without clashing.
+function claimKey(m: Mapping): string {
+  return `${m.season}:${m.episode}:${m.part ?? ''}`;
 }
 
 export function RemapFilesModal({
@@ -75,8 +81,13 @@ export function RemapFilesModal({
   });
 
   const rule = details?.rules.find((r) => r.id === ruleId);
+  const { data: splits, isLoading: splitsLoading } = useQuery({
+    queryKey: ['titleSplits', rule?.title.id],
+    queryFn: () => apiFetch<SeasonSplit[]>(`/api/titles/${rule?.title.id}/splits`),
+    enabled: Boolean(rule),
+  });
 
-  if (isLoading || !details) {
+  if (isLoading || splitsLoading || !details) {
     return (
       <Shell label={label} onClose={onClose}>
         <LoadingState label="Loading files..." />
@@ -119,12 +130,13 @@ export function RemapFilesModal({
     proposalReason: null,
     queueReason: null,
     torrentName: rule.torrentName,
+    releaseNumbering: rule.releaseNumbering,
   };
 
   let mappings: Mapping[] = [];
   let previewError: string | null = null;
   try {
-    mappings = expandRule(previewRule, ruleFiles);
+    mappings = expandRule(previewRule, ruleFiles, splits ?? []);
   } catch (err) {
     previewError = err instanceof Error ? err.message : 'Could not preview this rule.';
   }
@@ -135,7 +147,7 @@ export function RemapFilesModal({
   // flagging because it's the usual symptom of a remap typo.
   const claimCount = new Map<string, number>();
   for (const m of mappings) {
-    const key = `${m.season}:${m.episode}`;
+    const key = claimKey(m);
     claimCount.set(key, (claimCount.get(key) ?? 0) + 1);
   }
 
@@ -176,9 +188,18 @@ export function RemapFilesModal({
             const value = exceptions[String(file.id)];
             const mode = modeOf(value);
             const mapping = mappingByFile.get(file.id);
-            const shared = mapping
-              ? (claimCount.get(`${mapping.season}:${mapping.episode}`) ?? 0)
-              : 0;
+            // Overrides here are the final TMDB numbers. One stored by the
+            // proposal can hold the release's number instead, so the fields
+            // show what it resolves to and an edit pins that.
+            const shown =
+              value === undefined || value === 'ignore'
+                ? null
+                : value.absolute || !mapping
+                  ? value
+                  : mapping;
+            const pin = (season: number, episode: number) =>
+              update(file.id, { season, episode, absolute: true });
+            const shared = mapping ? (claimCount.get(claimKey(mapping)) ?? 0) : 0;
 
             return (
               <div
@@ -230,10 +251,7 @@ export function RemapFilesModal({
                       else {
                         // Start from what it currently resolves to, so fixing
                         // "E08 should be E07" is a one-field edit.
-                        update(file.id, {
-                          season: mapping?.season ?? rule.season,
-                          episode: mapping?.episode ?? 1,
-                        });
+                        pin(mapping?.season ?? rule.season, mapping?.episode ?? 1);
                       }
                     }}
                   >
@@ -243,20 +261,17 @@ export function RemapFilesModal({
                   </select>
                 </div>
 
-                {value !== undefined && value !== 'ignore' ? (
+                {shown ? (
                   <div className="form-row">
                     <div className="form-group" style={{ marginBottom: 0 }}>
                       <label>Season</label>
                       <input
                         type="number"
                         min={0}
-                        value={value.season}
+                        value={shown.season}
                         onChange={(e) => {
                           const n = parseInt(e.target.value, 10);
-                          update(file.id, {
-                            season: Number.isNaN(n) ? rule.season : Math.max(0, n),
-                            episode: value.episode,
-                          });
+                          pin(Number.isNaN(n) ? rule.season : Math.max(0, n), shown.episode);
                         }}
                       />
                     </div>
@@ -265,12 +280,9 @@ export function RemapFilesModal({
                       <input
                         type="number"
                         min={1}
-                        value={value.episode}
+                        value={shown.episode}
                         onChange={(e) =>
-                          update(file.id, {
-                            season: value.season,
-                            episode: Math.max(1, parseInt(e.target.value, 10) || 1),
-                          })
+                          pin(shown.season, Math.max(1, parseInt(e.target.value, 10) || 1))
                         }
                       />
                     </div>

@@ -39,7 +39,10 @@ import {
 import { logActivity, pruneActivity } from '../db/repositories/activityLogRepo.js';
 import { proposeRule, COMMIT_CONFIDENCE } from '../resolve/proposeRule.js';
 import { upsertRule, listQueuedProviderMismatchRules } from '../db/repositories/rulesRepo.js';
-import type { RuleException } from '../resolve/types.js';
+import type { Rule } from '../resolve/types.js';
+import { listSplitsForTitle } from '../db/repositories/seasonSplitsRepo.js';
+import { expandRule } from '../resolve/expandRule.js';
+import { toProviderEpisode, type SeasonSplit } from '../resolve/splits.js';
 import { rebuildAllMappings, rebuildMappingsForRule } from './materialize.js';
 import { isVideoFile } from './isVideoFile.js';
 import type { TitleMatch } from '../resolve/confidence.js';
@@ -186,12 +189,14 @@ function pickBestTmdbMatch(
 }
 
 async function toTitleMatch(title: Title, llm: LlmExtraction): Promise<TitleMatch> {
-  const tmdbSeasons = await fetchTmdbSeason(title.id, title.tmdbId, llm);
+  const splits = await listSplitsForTitle(title.id);
+  const tmdbSeasons = await fetchTmdbSeason(title.id, title.tmdbId, llm, splits);
   return {
     titleId: title.id,
     nameRu: title.nameRu,
     nameEn: title.nameEn,
     seasons: tmdbSeasons,
+    splits,
   };
 }
 
@@ -206,13 +211,16 @@ async function fetchTmdbSeason(
   titleId: string,
   tmdbId: number | null,
   llm: LlmExtraction,
+  splits: SeasonSplit[],
 ): Promise<TitleMatch['seasons']> {
   if (!tmdbId) {
     return [];
   }
-  const requiredEpisodes = llm.files
-    .map((f) => f.episode)
-    .filter((ep): ep is number => ep !== null);
+  // The LLM reports the release's own numbers; TMDB is asked about the
+  // numbers they become once split episodes are accounted for.
+  const requiredEpisodes = llm.files.flatMap((f) =>
+    f.episode === null ? [] : [toProviderEpisode(llm.season, f.episode, f.part ?? null, splits)],
+  );
   const row = await getOrRefreshProviderSeason(titleId, tmdbId, llm.season, requiredEpisodes);
   if (!row) {
     return [];
@@ -232,17 +240,18 @@ interface QueuedRetryResult {
   notifications: ProcessedEpisodeNotification[];
 }
 
-/** The season/episode pairs a 'manual'-numbering rule's exceptions assign
- * for one particular season -- what expandManual actually maps from, and
- * so exactly what needs to be "known" to TMDB before a queued
- * provider-mismatch rule can be promoted. */
-function requiredEpisodesForSeason(
-  exceptions: Record<string, RuleException>,
-  season: number,
-): number[] {
-  return Object.values(exceptions)
-    .filter((e): e is { season: number; episode: number } => e !== 'ignore' && e.season === season)
-    .map((e) => e.episode);
+/** The provider episodes a queued rule would map in its own season -- exactly
+ * what needs to be "known" to TMDB before it can be promoted. Expanded rather
+ * than read off the exceptions, which hold the release's numbers. */
+async function requiredEpisodesForRule(rule: Rule): Promise<number[]> {
+  if (rule.titleId === null) return [];
+  const files = await listVideoFilesForTorrent(rule.torrentHash);
+  const mappings = expandRule(
+    rule,
+    files.map((f) => ({ id: f.id, path: f.rawPath, isVideo: f.isVideo })),
+    await listSplitsForTitle(rule.titleId),
+  );
+  return mappings.filter((m) => m.season === rule.season).map((m) => m.episode);
 }
 
 /**
@@ -272,7 +281,7 @@ async function retryQueuedProviderMismatches(): Promise<QueuedRetryResult> {
       continue;
     }
 
-    const requiredEpisodes = requiredEpisodesForSeason(rule.exceptions, rule.season);
+    const requiredEpisodes = await requiredEpisodesForRule(rule);
     if (requiredEpisodes.length === 0) {
       continue;
     }
@@ -305,6 +314,7 @@ async function retryQueuedProviderMismatches(): Promise<QueuedRetryResult> {
         // is the write that stops the next run from re-finding it here.
         queueReason: null,
         torrentName: rule.torrentName,
+        releaseNumbering: rule.releaseNumbering,
       });
       const mappings = await rebuildMappingsForRule(savedRule.id);
       promoted++;

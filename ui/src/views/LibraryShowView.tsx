@@ -8,6 +8,7 @@ import {
   type EpisodeCell,
   type SeasonSummary,
 } from '../library.js';
+import { SeasonSplits } from '../components/SeasonSplits.js';
 import { NUMBERING_OPTIONS } from '../numbering.js';
 
 // One show: pick a season, see every episode as a tappable square, see which
@@ -192,6 +193,7 @@ export function LibraryShowView({ show, onBack, onEditRule, onRemapRule, onEditT
                       // duplicate keys made React keep stale rows.
                       <span key={i} className="ep-source">
                         <span className="mono ep-file">{src.path}</span>
+                        {src.part !== null && <span className="ep-from">Part {src.part}</span>}
                         <span className="ep-from">
                           from {ruleNames.get(src.ruleId) ?? 'an unknown torrent'}
                         </span>
@@ -207,12 +209,21 @@ export function LibraryShowView({ show, onBack, onEditRule, onRemapRule, onEditT
               </div>
             </section>
 
+            <SeasonSplits
+              key={`${show.id}:${season.number}`}
+              titleId={show.id}
+              season={season.number}
+              splits={season.season.splits}
+            />
+
             <section className="show-section">
               <h3>Where these episodes come from</h3>
               <ul className="source-list">
                 {season.season.rules.map((rule) => {
                   const mode = NUMBERING_OPTIONS.find((o) => o.value === rule.numbering);
-                  const overlap = overlaps.get(rule.id) ?? [];
+                  const overlap = (overlaps.get(rule.id) ?? []).filter((e) =>
+                    season.duplicates.includes(e),
+                  );
                   const mapsPicked = pickedRuleIds.has(rule.id);
                   return (
                     <li key={rule.id} className={`source-row ${mapsPicked ? 'highlight' : ''}`}>

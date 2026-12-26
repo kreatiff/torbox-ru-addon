@@ -1950,7 +1950,7 @@ textarea:focus {
 
 .preview-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 90px auto;
+  grid-template-columns: minmax(0, 1fr) 110px auto;
   align-items: center;
   gap: 12px;
   padding: 8px 14px;
@@ -2500,4 +2500,34 @@ textarea:focus {
 .source-warn {
   font-size: 12px;
   color: var(--accent-attention);
+}
+
+/* Split episodes: the editor on a show page and the numbering checkbox */
+.split-row,
+.split-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-top: 12px;
+}
+.split-row .number-field input {
+  width: 110px;
+}
+.split-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 0;
+  font-size: 13px;
+}
+.split-toggle input {
+  width: auto;
+  margin-top: 3px;
+}
+.split-toggle .editor-hint {
+  display: block;
+}
+.split-error {
+  color: var(--accent-danger);
 }

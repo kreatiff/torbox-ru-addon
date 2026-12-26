@@ -274,3 +274,19 @@ Not done: the per-rule "Remap files" dialog and the editor's per-file overrides 
 | **The loser is filtered out of the desired set before writing**, not deleted afterwards. | `rebuildFor`'s check-then-write compares desired with stored, so a delete after the fact would make that comparison differ every tick and rewrite the library forever. Steady state still writes nothing (covered by a test). |
 | **Two files of one rule on one episode are left alone.** | That is the rule's own numbering, not a conflict between torrents, and the Library still flags it as doubled. |
 | **A gone torrent loses to an active one.** | Otherwise deleting the newest torrent from TorBox would hide a perfectly playable older one. |
+
+## Split episodes ("9 выпуск 1 часть" / "2 часть")
+
+| Decision | Why |
+| --- | --- |
+| Each part gets its own episode number, and later episodes move up | TMDB and TVDB both number the parts separately for the show that prompted this (Ставка на любовь S3: release 10 is E11). Mapping both parts to one episode would leave every later episode wrong. |
+| Rules keep the *release's* numbers (`rules.release_numbering`); `season_splits` holds which episodes are split; `expandRule` combines them | "10 выпуск" alone doesn't reveal that 9 was split. Deriving at rebuild time means a split learned late corrects episodes already mapped. |
+| Existing manual rules migrate as provider-numbered, auto rules as release-numbered | Manual numbers may have been typed against TMDB; moving them silently would break working mappings. |
+| Splits are learned only from torrents in the library, never from feed titles, and only up to 4 parts | Anyone can post a feed title, so one bad title could renumber a season. The cost: if the split episode is never added, the split has to be entered by hand. |
+| A manual edit always wins over a learned split, and removing one stores `parts = 1` | Deleting the row would let the next ingest learn it again from the same name. |
+| Parts default to separate episodes, except when a complete pack ("10 из 10") has no more releases than the provider has episodes | That is the only case where the names themselves show the provider lists the parts once. Anything else is one checkbox in the Library. |
+| Feed packs are pre-mapped from their first episode, but only if the title states one | "1-6 серии" starts at 1; "10 из 10 выпуск" only gives the last number, so it goes through the normal ingest proposal. A range of parts ("9 выпуск 1-2 часть") is not a range of episodes. |
+| Queue retry and the TMDB refresh ask about the *shifted* episode numbers | The stored numbers are the release's. Checking release 10 when it is really E11 would promote a rule too early. |
+| "Newest torrent owns an episode" compares per part when a split shares one episode | Part 1 and part 2 are different content under one number. A newer whole episode still replaces both. |
+| Numbers set in the Remap dialog are stored with `absolute: true` and never shifted | The dialog shows and edits the final TMDB number, so shifting it again would be wrong. |
+| `Rule.releaseNumbering` is required in TypeScript | Two paths (remap, queue retry) re-save whole rules; an optional field would be dropped silently. |

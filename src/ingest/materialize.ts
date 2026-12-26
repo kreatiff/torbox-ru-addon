@@ -1,10 +1,15 @@
 import { NotFoundError } from '../db/errors.js';
 import { listVideoFilesForTorrent } from '../db/repositories/filesRepo.js';
 import { listMappingsForRule, replaceMappingsForRule } from '../db/repositories/mappingsRepo.js';
+import { logActivity } from '../db/repositories/activityLogRepo.js';
+import { getProviderSeason } from '../db/repositories/providerSeasonsRepo.js';
 import { getRuleById, listRules } from '../db/repositories/rulesRepo.js';
+import { listSplitsForTitle, recordLearnedSplit } from '../db/repositories/seasonSplitsRepo.js';
+import { getTitleById } from '../db/repositories/titlesRepo.js';
 import { listTorrentRecency } from '../db/repositories/torrentsRepo.js';
 import { logger } from '../logger.js';
-import { expandRule } from '../resolve/expandRule.js';
+import { expandRule, toReleaseEntries } from '../resolve/expandRule.js';
+import { learnSplits, toProviderEpisode, type SeasonSplit } from '../resolve/splits.js';
 import { MEDIUM_SCORE_THRESHOLD } from '../resolve/confidence.js';
 import type { Mapping, Rule, RuleFile } from '../resolve/types.js';
 
@@ -14,6 +19,44 @@ import type { Mapping, Rule, RuleFile } from '../resolve/types.js';
  * persists below this floor) must stay inert until a human accepts it. */
 function isPendingReview(rule: Rule): boolean {
   return rule.source === 'auto' && rule.confidence < MEDIUM_SCORE_THRESHOLD;
+}
+
+/**
+ * Stores splits read off a release's own names. Returns true when that
+ * taught us something new, meaning the title's other mappings are stale.
+ */
+async function recordLearnedSplits(titleId: string, splits: SeasonSplit[]): Promise<boolean> {
+  let changed = false;
+  for (const split of splits) {
+    if (!(await recordLearnedSplit(titleId, split))) continue;
+    changed = true;
+    logger.info({ titleId, ...split }, 'learned a split episode');
+    const title = await getTitleById(titleId);
+    await logActivity(
+      'torbox',
+      `${title?.nameRu ?? 'Unknown show'} — season ${split.season}, release episode ${split.episode} ` +
+        `comes in ${split.parts} parts; ` +
+        (split.separate
+          ? 'later episodes were renumbered to match. Edit this in the Library if it is wrong.'
+          : 'both are kept under one episode.'),
+    );
+  }
+  return changed;
+}
+
+async function learnFromRule(rule: Rule, files: RuleFile[]): Promise<boolean> {
+  if (rule.titleId === null || !rule.releaseNumbering) {
+    return false;
+  }
+  const entries = toReleaseEntries(rule, files);
+  if (!entries.some((e) => e.part !== null)) {
+    return false;
+  }
+  const provider = await getProviderSeason(rule.titleId, rule.season, 'tmdb');
+  return recordLearnedSplits(
+    rule.titleId,
+    learnSplits(entries, rule.torrentName, provider?.episode_count ?? null),
+  );
 }
 
 /**
@@ -35,6 +78,7 @@ function sameMappings(desired: Mapping[], current: Mapping[]): boolean {
       mapping.titleId === stored.titleId &&
       mapping.season === stored.season &&
       mapping.episode === stored.episode &&
+      (mapping.part ?? null) === (stored.part ?? null) &&
       mapping.ruleId === stored.ruleId
     );
   });
@@ -60,22 +104,37 @@ function sameMappings(desired: Mapping[], current: Mapping[]): boolean {
  * The write check-then-write rationale from before still holds: rebuildAll
  * runs over everything every tick, and in the steady state writes nothing.
  */
-async function reconcileGroup(rules: Rule[]): Promise<{
+async function reconcileGroup(
+  titleId: string | null,
+  rules: Rule[],
+): Promise<{
   mappingsByRule: Map<string, Mapping[]>;
   rewritten: number;
   failed: number;
 }> {
-  const expanded = new Map<string, Mapping[]>();
+  // Learn from every rule before expanding any: a split stated by one torrent
+  // moves the episodes of the title's other torrents.
+  const filesByRule = new Map<string, RuleFile[]>();
   let failed = 0;
   for (const rule of rules) {
     try {
       const files = await listVideoFilesForTorrent(rule.torrentHash);
-      const ruleFiles: RuleFile[] = files.map((f) => ({
-        id: f.id,
-        path: f.rawPath,
-        isVideo: f.isVideo,
-      }));
-      expanded.set(rule.id, expandRule(rule, ruleFiles));
+      const ruleFiles = files.map((f) => ({ id: f.id, path: f.rawPath, isVideo: f.isVideo }));
+      await learnFromRule(rule, ruleFiles);
+      filesByRule.set(rule.id, ruleFiles);
+    } catch (err) {
+      failed++;
+      logger.error({ err, ruleId: rule.id }, 'failed to read files for rule');
+    }
+  }
+  const splits = titleId === null ? [] : await listSplitsForTitle(titleId);
+
+  const expanded = new Map<string, Mapping[]>();
+  for (const rule of rules) {
+    const ruleFiles = filesByRule.get(rule.id);
+    if (!ruleFiles) continue;
+    try {
+      expanded.set(rule.id, expandRule(rule, ruleFiles, splits));
     } catch (err) {
       failed++;
       logger.error({ err, ruleId: rule.id }, 'failed to rebuild mappings for rule');
@@ -96,12 +155,24 @@ async function reconcileGroup(rules: Rule[]): Promise<{
     return (order.get(a.id) ?? 0) > (order.get(b.id) ?? 0);
   };
 
+  // Where the provider lists a split episode once, its parts are different
+  // content sharing one number: only the same part, or the whole episode,
+  // competes. Everywhere else the episode number alone decides.
+  const shared = new Set(
+    splits
+      .filter((s) => !s.separate && s.parts > 1)
+      .map((s) => `${s.season}:${toProviderEpisode(s.season, s.episode, null, splits)}`),
+  );
+  const wholeKey = (m: Mapping): string => `${m.season}:${m.episode}`;
+  const keyOf = (m: Mapping): string =>
+    m.part !== undefined && shared.has(wholeKey(m)) ? `${wholeKey(m)}:${m.part}` : wholeKey(m);
+
   const rulesById = new Map(rules.map((r) => [r.id, r]));
   const winner = new Map<string, Rule>();
   for (const [ruleId, mappings] of expanded) {
     const rule = rulesById.get(ruleId) as Rule;
     for (const m of mappings) {
-      const key = `${m.season}:${m.episode}`;
+      const key = keyOf(m);
       const current = winner.get(key);
       if (!current || beats(rule, current)) winner.set(key, rule);
     }
@@ -110,7 +181,14 @@ async function reconcileGroup(rules: Rule[]): Promise<{
   const mappingsByRule = new Map<string, Mapping[]>();
   let rewritten = 0;
   for (const [ruleId, mappings] of expanded) {
-    const desired = mappings.filter((m) => winner.get(`${m.season}:${m.episode}`)?.id === ruleId);
+    const rule = rulesById.get(ruleId) as Rule;
+    const desired = mappings.filter((m) => {
+      if (winner.get(keyOf(m))?.id !== ruleId) return false;
+      // A newer torrent holding the whole episode replaces an older part; a
+      // newer part never hides an older whole episode.
+      const whole = winner.get(wholeKey(m));
+      return !whole || whole.id === ruleId || beats(rule, whole);
+    });
     mappingsByRule.set(ruleId, desired);
     const current = await listMappingsForRule(ruleId);
     if (!sameMappings(desired, current)) {
@@ -139,8 +217,14 @@ export async function rebuildMappingsForRule(ruleId: string): Promise<Mapping[]>
     throw new NotFoundError(`rule ${ruleId}`);
   }
   const group = groupFor(await listRules(), rule.titleId, rule);
-  const { mappingsByRule } = await reconcileGroup(group);
+  const { mappingsByRule } = await reconcileGroup(rule.titleId, group);
   return mappingsByRule.get(rule.id) ?? [];
+}
+
+/** Re-derives every live rule of one title -- needed when a human edits its
+ * splits, since a split moves every later episode of the season. */
+export async function rebuildMappingsForTitle(titleId: string): Promise<void> {
+  await reconcileGroup(titleId, groupFor(await listRules(), titleId));
 }
 
 export interface RebuildAllSummary {
@@ -176,6 +260,7 @@ export async function rebuildAllMappings(): Promise<RebuildAllSummary> {
   for (const [titleId, group] of byTitle) {
     try {
       const { mappingsByRule, rewritten, failed } = await reconcileGroup(
+        titleId,
         groupFor(group, titleId, undefined),
       );
       rulesProcessed += mappingsByRule.size;

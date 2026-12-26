@@ -71,8 +71,15 @@ async function preMapIfPossible(
     logger.warn({ rawTitle }, 'Could not determine torrent hash for pre-mapping; skipping');
     return;
   }
-  const { season, episode } = parseFeedEntrySeasonEpisode(rawTitle);
+  const { season, episode, part, isPack } = parseFeedEntrySeasonEpisode(rawTitle);
   if (season === null || episode === null) {
+    return;
+  }
+  // "9 выпуск 1-2 часть" is a range of parts, not of episodes.
+  const rangeStart = part ? null : parseFeedEntryRangeStart(rawTitle);
+  if (isPack && rangeStart === null) {
+    // "10 из 10 выпуск": a pack whose first episode the title doesn't state.
+    // `episode` is its last one, so leave it to the ingest-time proposal.
     return;
   }
 
@@ -93,7 +100,7 @@ async function preMapIfPossible(
       sort: 'natural',
       // The pack's first episode, not the title's last: "1-6 серии" parses as
       // episode 6, and sequential numbering counts upward from here.
-      startEpisode: parseFeedEntryRangeStart(rawTitle) ?? episode,
+      startEpisode: rangeStart ?? episode,
       absoluteOffset: null,
       exceptions: {},
       confidence: 1.0,
@@ -101,6 +108,7 @@ async function preMapIfPossible(
       proposalReason: 'Pre-mapped at download time from the RuTracker feed entry title',
       queueReason: null,
       torrentName: rawTitle,
+      releaseNumbering: true,
     });
     logger.info({ hash, titleId, season, episode }, 'pre-mapped torrent ahead of ingest');
   } catch (err) {

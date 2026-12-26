@@ -24,6 +24,7 @@ const chatCompletionSchema = z.object({
 const extractionFileSchema = z.object({
   fileId: z.number().int(),
   episode: z.number().int().nullable(),
+  part: z.number().int().min(1).max(9).nullish(),
 });
 
 const extractionSchema = z.object({
@@ -39,6 +40,8 @@ const extractionSchema = z.object({
 export interface LlmExtractionFile {
   fileId: number;
   episode: number | null;
+  /** Which part this file is, when the release splits an episode. */
+  part?: number | null | undefined;
 }
 
 export interface LlmExtraction {
@@ -65,13 +68,19 @@ Return ONLY a single JSON object, no markdown code fences, no commentary, matchi
   "titleEn": string|null, // English/transliterated title if you can infer one, else null
   "year": number|null,    // first-air year if present, else null
   "season": number,       // season number (default 1 if the torrent doesn't specify one)
-  "files": [{ "fileId": number, "episode": number|null }], // one entry per video file given, in the order given
+  "files": [{ "fileId": number, "episode": number|null, "part": number|null }], // one entry per video file given, in the order given
   "confident": boolean,   // true only if you are confident about BOTH the title AND every episode number
   "reasoning": string     // one or two sentences explaining your extraction, for a human reviewer
 }
 
 "episode" should be null for a file that is not a real episode (trailer, sample, extras, behind-the-scenes),
 not a guessed number.
+
+"part" is for one episode released as several files: "09 выпуск 1 часть" and "09 выпуск 2 часть" are
+episode 9 part 1 and episode 9 part 2; "09.1 выпуск" and "09.2 выпуск" mean the same. Use null for a
+file that holds a whole episode. ALWAYS report the episode number exactly as the release states it --
+never renumber later episodes to make room for the parts ("10 выпуск" stays episode 10). Being split
+into parts is normal and is not a reason to be less confident.
 
 Known pitfalls to watch for, from real failures of a previous regex-based extractor:
 - Torrent names often carry a leading site tag before the real title, e.g. "rutor.info_Show Name ...".

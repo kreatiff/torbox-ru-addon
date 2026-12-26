@@ -644,6 +644,65 @@ describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
     expect(Number(activityAfterSecondRun.rows[0].count)).toBe(5);
   });
 
+  it('promotes a queued rule once the provider lists its episode after splits', async () => {
+    const title = await pool.query(`insert into titles (name_ru) values ('Шоу') returning id`);
+    const titleId = title.rows[0].id;
+    const seasonOf = (count: number) =>
+      pool.query(
+        `insert into provider_seasons (title_id, season, source, episode_count, episodes, fetched_at)
+         values ($1, 3, 'tmdb', $2, $3, now())
+         on conflict (title_id, season, source) do update set episodes = excluded.episodes`,
+        [
+          titleId,
+          count,
+          JSON.stringify(Array.from({ length: count }, (_, i) => ({ episode: i + 1 }))),
+        ],
+      );
+    await pool.query(
+      `insert into season_splits (title_id, season, episode, parts, separate, source)
+       values ($1, 3, 9, 2, true, 'auto')`,
+      [titleId],
+    );
+    stubTorboxApi({
+      mylist: [
+        { id: 9, hash: 'hash-q', name: 'Шоу 10', files: [{ id: 1, name: '10.mp4', size: 1 }] },
+      ],
+    });
+    await runIngest();
+    const file = await pool.query('select id from files');
+    await pool.query('delete from rules');
+    await pool.query(
+      `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, exceptions, confidence, source, queue_reason, release_numbering)
+       values ('hash-q', $1, 3, 'manual', 'natural', 1, $2, 0.44, 'auto', 'provider_mismatch', true)`,
+      [titleId, JSON.stringify({ [file.rows[0].id]: { season: 3, episode: 10 } })],
+    );
+
+    // Release 10 is provider episode 11, so ten known episodes aren't enough.
+    await seasonOf(10);
+    await runIngest();
+    expect((await pool.query('select * from mappings')).rows).toEqual([]);
+
+    await seasonOf(11);
+    await runIngest();
+    expect((await pool.query('select episode from mappings')).rows).toEqual([{ episode: 11 }]);
+  });
+
+  it('never learns a split from a feed title alone', async () => {
+    await pool.query(`insert into titles (name_ru) values ('Большой куш')`);
+    stubTorboxApi({
+      mylist: [{ id: 9, hash: 'hash-h', name: 'Show', files: [] }],
+      feedXml: `<feed><entry>
+        <id>tag:rto.feed,2026-08-03:/t/1</id>
+        <link href="https://rutracker.org/forum/viewtopic.php?t=1" />
+        <updated>2026-08-03T09:44:54+00:00</updated>
+        <title>Большой куш 2 сезон: 2 выпуск 3 часть [2026, WEBRip]</title>
+      </entry></feed>`,
+    });
+
+    expect((await runIngest()).feedEntriesMatched).toBe(1);
+    expect((await pool.query('select * from season_splits')).rows).toEqual([]);
+  });
+
   it('does not store unmatched feed entries by default', async () => {
     // No titles inserted at all -- every one of the fixture's 50 entries is
     // unmatched.

@@ -100,6 +100,7 @@ describe.skipIf(!hasTestDb)('rulesRepo', () => {
         proposalReason: 'Queued: whatever prose this happens to be',
         queueReason: 'provider_mismatch',
         torrentName: 'Тестовое шоу S02',
+        releaseNumbering: false,
       });
       expect(await listQueuedProviderMismatchRules()).toHaveLength(1);
 
@@ -119,6 +120,7 @@ describe.skipIf(!hasTestDb)('rulesRepo', () => {
         proposalReason: 'Auto-recovered: TMDB now lists season 2 episode(s) 11',
         queueReason: null,
         torrentName: 'Тестовое шоу S02',
+        releaseNumbering: false,
       });
       expect(await listQueuedProviderMismatchRules()).toHaveLength(0);
     });

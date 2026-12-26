@@ -1,10 +1,11 @@
 import { useEffect, useEffectEvent, useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import type { UseMutationResult } from '@tanstack/react-query';
 import { CheckCircle, AlertTriangle, Search, RefreshCw, Sparkles } from 'lucide-react';
 import { apiFetch } from '../api.js';
 import { expandRule } from '../../../src/resolve/expandRule.ts';
 import type { RuleFile, Mapping, Rule, RuleException } from '../../../src/resolve/types.ts';
+import type { SeasonSplit } from '../../../src/resolve/splits.ts';
 import type {
   TmdbSearchResult,
   SelectedShowInfo,
@@ -29,6 +30,9 @@ interface InitialForm {
   startEpisode: number;
   absoluteOffset: number | null;
   exceptions: Record<string, RuleException>;
+  // Whether the numbers are the release's own, so that split episodes
+  // ("9 выпуск 1/2 часть") move the ones after them.
+  releaseNumbering: boolean;
   selectedShow: SelectedShowInfo | null;
   searchQuery: string;
 }
@@ -49,6 +53,7 @@ function deriveInitialForm(
       startEpisode: editingRule.startEpisode,
       absoluteOffset: editingRule.absoluteOffset,
       exceptions: editingRule.exceptions,
+      releaseNumbering: editingRule.releaseNumbering,
       selectedShow: {
         titleId: editingRule.title.id,
         tmdbId: editingRule.title.tmdbId,
@@ -68,6 +73,7 @@ function deriveInitialForm(
       startEpisode: proposal.startEpisode,
       absoluteOffset: proposal.absoluteOffset,
       exceptions: proposal.exceptions,
+      releaseNumbering: proposal.releaseNumbering,
       selectedShow:
         proposal.titleId && proposal.title
           ? {
@@ -91,6 +97,7 @@ function deriveInitialForm(
     startEpisode: 1,
     absoluteOffset: null,
     exceptions: {},
+    releaseNumbering: true,
     selectedShow: null,
     searchQuery: seasonMatch ? name.replace(seasonMatch[0], '').trim() : name,
   };
@@ -149,6 +156,12 @@ function LabellerForm({
   const [startEpisode, setStartEpisode] = useState(init.startEpisode);
   const [absoluteOffset, setAbsoluteOffset] = useState<number | null>(init.absoluteOffset);
   const [exceptions, setExceptions] = useState<Record<string, RuleException>>(init.exceptions);
+  const [releaseNumbering, setReleaseNumbering] = useState(init.releaseNumbering);
+  const { data: knownSplits } = useQuery({
+    queryKey: ['titleSplits', selectedShow?.titleId],
+    queryFn: () => apiFetch<SeasonSplit[]>(`/api/titles/${selectedShow?.titleId}/splits`),
+    enabled: Boolean(selectedShow?.titleId),
+  });
   const [showAllFiles, setShowAllFiles] = useState(false);
   // Inline replacements for the old alert() calls: an alert blocks the page
   // and, on a phone, is easy to dismiss without reading.
@@ -169,6 +182,7 @@ function LabellerForm({
       setStartEpisode(data.proposal.startEpisode);
       setAbsoluteOffset(data.proposal.absoluteOffset);
       setExceptions(data.proposal.exceptions);
+      setReleaseNumbering(data.proposal.releaseNumbering);
       setSelectedShow(
         data.title
           ? {
@@ -223,6 +237,7 @@ function LabellerForm({
     proposalReason: null,
     queueReason: null,
     torrentName: details.rawNameAtIngest,
+    releaseNumbering,
   };
   const ruleFiles: RuleFile[] = videoFiles.map((f) => ({
     id: f.id,
@@ -232,7 +247,7 @@ function LabellerForm({
   let previewMappings: Mapping[] = [];
   let previewError: string | null = null;
   try {
-    previewMappings = expandRule(rule, ruleFiles);
+    previewMappings = expandRule(rule, ruleFiles, knownSplits ?? []);
   } catch (err) {
     previewError = err instanceof Error ? err.message : 'Error executing rule preview.';
   }
@@ -259,6 +274,7 @@ function LabellerForm({
       startEpisode,
       absoluteOffset,
       exceptions,
+      releaseNumbering,
       // A titleId carried over from the proposal or an edit (show unchanged)
       // skips re-resolving external ids from TMDB server-side; a fresh pick
       // from search always goes through `title` instead.
@@ -291,7 +307,12 @@ function LabellerForm({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const setException = (fileId: number, value: 'none' | 'ignore' | 'custom', customEp?: number) => {
+  const setException = (
+    fileId: number,
+    value: 'none' | 'ignore' | 'custom',
+    customEp?: number,
+    extra: { part?: number | undefined; absolute?: true | undefined } = {},
+  ) => {
     setExceptions((prev) => {
       const copy = { ...prev };
       if (value === 'none') {
@@ -299,7 +320,12 @@ function LabellerForm({
       } else if (value === 'ignore') {
         copy[String(fileId)] = 'ignore';
       } else if (value === 'custom' && customEp !== undefined) {
-        copy[String(fileId)] = { season, episode: customEp };
+        copy[String(fileId)] = {
+          season,
+          episode: customEp,
+          ...(extra.part ? { part: extra.part } : {}),
+          ...(extra.absolute ? { absolute: true } : {}),
+        };
       }
       return copy;
     });
@@ -533,6 +559,20 @@ function LabellerForm({
             ))}
           </div>
           <p className="editor-hint">{selectedNumbering?.hint}</p>
+          <label className="split-toggle">
+            <input
+              type="checkbox"
+              checked={releaseNumbering}
+              onChange={(e) => setReleaseNumbering(e.target.checked)}
+            />
+            <span>
+              Use the release&apos;s episode numbers
+              <span className="editor-hint">
+                Episodes after a split one (part 1, part 2) are moved up to match TMDB. Turn off if
+                the numbers here are already TMDB&apos;s.
+              </span>
+            </span>
+          </label>
         </div>
 
         {/* Live preview, also where per-file overrides live */}
@@ -576,6 +616,7 @@ function LabellerForm({
                         >
                           S{String(resolved.season).padStart(2, '0')}E
                           {String(resolved.episode).padStart(2, '0')}
+                          {resolved.part ? ` part ${resolved.part}` : ''}
                         </span>
                       ) : exceptionVal === 'ignore' ? (
                         <span className="badge neutral">Skipped</span>
@@ -605,16 +646,40 @@ function LabellerForm({
                         <option value="custom">Set episode</option>
                       </select>
                       {typeof exceptionVal === 'object' && exceptionVal !== null && (
-                        <input
-                          type="number"
-                          min={1}
-                          aria-label="Episode number"
-                          value={exceptionVal.episode}
-                          onChange={(e) =>
-                            setException(file.id, 'custom', parseInt(e.target.value, 10) || 1)
-                          }
-                          style={{ width: 72 }}
-                        />
+                        <>
+                          <input
+                            type="number"
+                            min={1}
+                            aria-label="Episode number"
+                            value={exceptionVal.episode}
+                            onChange={(e) =>
+                              setException(
+                                file.id,
+                                'custom',
+                                parseInt(e.target.value, 10) || 1,
+                                exceptionVal,
+                              )
+                            }
+                            style={{ width: 72 }}
+                          />
+                          {releaseNumbering && !exceptionVal.absolute && (
+                            <input
+                              type="number"
+                              min={1}
+                              max={9}
+                              aria-label="Part"
+                              title="Part of a split episode. Leave empty to read it from the file name."
+                              placeholder="part"
+                              value={exceptionVal.part ?? ''}
+                              onChange={(e) =>
+                                setException(file.id, 'custom', exceptionVal.episode, {
+                                  part: parseInt(e.target.value, 10) || undefined,
+                                })
+                              }
+                              style={{ width: 64 }}
+                            />
+                          )}
+                        </>
                       )}
                     </span>
                   </div>

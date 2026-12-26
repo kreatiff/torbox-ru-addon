@@ -38,9 +38,19 @@ export interface Rule {
   proposalReason: string | null;
   queueReason: QueueReason | null;
   torrentName: string | null;
+  /** True when episode numbers are the release's own ("9 выпуск"), so the
+   * season's splits (splits.ts) apply on top. False means they are
+   * already provider numbers and must be left alone. Required, like
+   * queueReason, so a path that re-saves a rule can't silently drop it. */
+  releaseNumbering: boolean;
 }
 
-export type RuleException = { season: number; episode: number } | 'ignore';
+// `part` is only meaningful under releaseNumbering; when absent, expandRule
+// falls back to whatever part the file name states. `absolute` marks a number a
+// human gave as the final provider one (the Remap dialog), exempt from splits.
+export type RuleException =
+  | { season: number; episode: number; part?: number | undefined; absolute?: true | undefined }
+  | 'ignore';
 
 // The minimal per-file shape expandRule actually needs -- deliberately not the
 // full DB File type, so this pure module stays decoupled from torbox_file_id/
@@ -56,6 +66,8 @@ export interface Mapping {
   titleId: string | null;
   season: number;
   episode: number;
+  /** Which part of a split episode this file is; absent when not split. */
+  part?: number;
   ruleId: string;
 }
 

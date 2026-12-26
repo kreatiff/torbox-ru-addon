@@ -332,6 +332,7 @@ function AdminApp() {
       startEpisode: p.startEpisode,
       absoluteOffset: p.absoluteOffset,
       exceptions: p.exceptions,
+      releaseNumbering: p.releaseNumbering,
       titleId: p.titleId,
     });
   };

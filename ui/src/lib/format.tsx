@@ -92,3 +92,9 @@ export function formatBytes(bytes: number): string {
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
+
+// " part 2" / " part 1-2" for a feed entry covering part of a split episode.
+export function formatPart(part: { from: number; to: number } | null): string {
+  if (!part) return '';
+  return ` part ${part.from}${part.to > part.from ? `-${part.to}` : ''}`;
+}

@@ -3,6 +3,7 @@
 // import just the handful it uses.
 
 import type { RuleException } from '../../src/resolve/types.ts';
+import type { SeasonSplit } from '../../src/resolve/splits.ts';
 
 // --- API response / request shapes (mirrors src/http/routes/api/index.ts) ---
 export interface TmdbSearchResult {
@@ -34,6 +35,7 @@ export interface ExistingRule {
   startEpisode: number;
   absoluteOffset: number | null;
   exceptions: Record<string, RuleException>;
+  releaseNumbering: boolean;
   // The name the server expands a 'parsed' rule with -- the Remap dialog's
   // preview must use the same one to match what actually gets materialised.
   torrentName: string | null;
@@ -65,6 +67,7 @@ export interface QueueItem {
     startEpisode: number;
     absoluteOffset: number | null;
     exceptions: Record<string, RuleException>;
+    releaseNumbering: boolean;
     // Only set once the LLM/regex proposal resolved to a known or
     // TMDB-found title -- expandRule requires a resolved title to run at
     // all (see proposeRule.ts), so a null here means there is nothing safe
@@ -107,6 +110,7 @@ export interface SaveRuleBody {
   startEpisode: number;
   absoluteOffset?: number | null;
   exceptions: Record<string, RuleException>;
+  releaseNumbering: boolean;
   title?: {
     tmdbId?: number | null;
     nameRu: string;
@@ -147,6 +151,7 @@ export interface PreviewResponse {
     startEpisode: number;
     absoluteOffset: number | null;
     exceptions: Record<string, RuleException>;
+    releaseNumbering: boolean;
   };
   title: {
     id: string;
@@ -162,7 +167,7 @@ export interface LibraryEpisode {
   episode: number;
   count: number;
   files: string[];
-  sources: { path: string; ruleId: string }[];
+  sources: { path: string; ruleId: string; part: number | null }[];
 }
 
 export interface LibraryRule {
@@ -180,6 +185,7 @@ export interface LibrarySeason {
   mappedEpisodesCount: number;
   totalEpisodesCount: number | null;
   episodes: LibraryEpisode[];
+  splits: SeasonSplit[];
   rules: LibraryRule[];
 }
 
@@ -317,6 +323,7 @@ export interface FeedItem {
   downloadedAt: string | null;
   season: number | null;
   episode: number | null;
+  part: { from: number; to: number } | null;
   alreadyInLibrary: boolean;
 }
 

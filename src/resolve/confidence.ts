@@ -1,3 +1,5 @@
+import type { SeasonSplit } from './splits.js';
+
 // Exported: this is the floor GET /api/queue, rebuildAllMappings(), and
 // proposeRule() use to recognise a rule as still pending human review
 // (source: 'auto' and confidence below this). Previously also the boundary
@@ -18,4 +20,6 @@ export interface TitleMatch {
   nameRu: string;
   nameEn: string | null;
   seasons: ProviderSeason[];
+  /** Split episodes already known for this title. */
+  splits?: SeasonSplit[];
 }

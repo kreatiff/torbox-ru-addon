@@ -319,6 +319,11 @@ sort, exceptions, and show — change anything and save to update it in place
 (or move it to a different season; the old rule and its mappings are cleaned
 up automatically rather than left behind).
 
+**Split episodes.** When a release ships one episode as "9 выпуск 1 часть" and
+"2 часть", each part is mapped to its own TMDB episode and later episodes move up
+to match. Splits are picked up from the names of torrents you've added; use **Edit splits** under
+a season in the Library to correct them.
+
 Titles carry `tmdb_id`/`imdb_id`/`tvdb_id` together, not just one provider id,
 so matching against RuTracker feed entries and AIOStreams/Stremio requests
 stays reliable even when a show is missing one of the three. Whenever a

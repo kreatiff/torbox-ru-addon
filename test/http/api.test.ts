@@ -247,6 +247,7 @@ describe.skipIf(!hasTestDb)('GET /api/torrents/:hash (real Postgres)', () => {
         startEpisode: 1,
         absoluteOffset: null,
         exceptions: {},
+        releaseNumbering: false,
         // The Library's Remap dialog needs this to preview a 'parsed' rule
         // with the same name the server expands it with.
         torrentName: null,
@@ -773,7 +774,7 @@ describe.skipIf(!hasTestDb)('GET /api/library (real Postgres)', () => {
         episode: 1,
         count: 1,
         files: ['01.mp4'],
-        sources: [{ path: '01.mp4', ruleId: rule.rows[0].id }],
+        sources: [{ path: '01.mp4', ruleId: rule.rows[0].id, part: null }],
       },
     ]);
     expect(body[0].seasons[0].rules).toEqual([
@@ -1089,6 +1090,27 @@ describe.skipIf(!hasTestDb)('PUT /api/rules/:id/exceptions (real Postgres)', () 
     expect(await mappingsOf(ruleId)).toEqual([
       { raw_path: 'a.mp4', season: 3, episode: 1 },
       { raw_path: 'c.mp4', season: 4, episode: 2 },
+    ]);
+    await app.close();
+  });
+
+  it('keeps release numbering, but takes a remapped file as already final', async () => {
+    const { ruleId, titleId, fileIds } = await seedRule({});
+    await pool.query('update rules set release_numbering = true, start_episode = 10');
+    await pool.query(
+      `insert into season_splits (title_id, season, episode, parts, separate, source)
+       values ($1, 3, 9, 2, true, 'manual')`,
+      [titleId],
+    );
+    const app = await build();
+    const response = await put(app, ruleId, {
+      exceptions: { [String(fileIds[2])]: { season: 3, episode: 20, absolute: true } },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(await mappingsOf(ruleId)).toEqual([
+      { raw_path: 'a.mp4', season: 3, episode: 11 },
+      { raw_path: 'b.mp4', season: 3, episode: 12 },
+      { raw_path: 'c.mp4', season: 3, episode: 20 },
     ]);
     await app.close();
   });
@@ -1564,6 +1586,105 @@ describe.skipIf(!hasTestDb)('GET /api/feed season/episode/alreadyInLibrary (real
     const body = response.json() as { topicId: number; alreadyInLibrary: boolean }[];
     expect(body.find((e) => e.topicId === 3)).toMatchObject({ alreadyInLibrary: false });
     await app.close();
+  });
+});
+
+describe.skipIf(!hasTestDb)('split episodes API (real Postgres)', () => {
+  let titleId: string;
+  let app: FastifyInstance;
+  let headers: { cookie: string };
+
+  beforeEach(async () => {
+    await truncateAll();
+    const title = await pool.query(
+      `insert into titles (name_ru) values ('Ставка на любовь') returning id`,
+    );
+    titleId = title.rows[0].id;
+    await pool.query(
+      `insert into torrents (hash, torbox_id, raw_name_at_ingest, last_seen) values ('h10', 1, 'Ставка на любовь 3 сезон 10 выпуск', now())`,
+    );
+    await pool.query(
+      `insert into files (torrent_hash, torbox_file_id, raw_path, size, is_video) values ('h10', 1, 'v.mp4', 1, true)`,
+    );
+    app = await build();
+    headers = { cookie: makeSessionCookie(app) };
+  });
+  afterEach(async () => {
+    await app.close();
+  });
+
+  const saveTen = (releaseNumbering?: boolean) =>
+    app.inject({
+      method: 'POST',
+      url: '/api/rules',
+      headers,
+      payload: {
+        torrentHash: 'h10',
+        titleId,
+        season: 3,
+        numbering: 'sequential',
+        sort: 'natural',
+        startEpisode: 10,
+        ...(releaseNumbering === undefined ? {} : { releaseNumbering }),
+      },
+    });
+  const putSplits = (splits: unknown) =>
+    app.inject({
+      method: 'PUT',
+      url: `/api/titles/${titleId}/seasons/3/splits`,
+      headers,
+      payload: { splits },
+    });
+  const librarySeason = async () =>
+    (await app.inject({ method: 'GET', url: '/api/library', headers })).json()[0].seasons[0];
+
+  it('renumbers mapped episodes when splits are edited, and shows both in the library', async () => {
+    expect((await saveTen(true)).statusCode).toBe(200);
+    expect((await librarySeason()).episodes).toMatchObject([{ episode: 10 }]);
+
+    const split = { episode: 9, parts: 2, separate: true };
+    expect((await putSplits([split])).statusCode).toBe(200);
+    const season = await librarySeason();
+    expect(season.episodes).toMatchObject([{ episode: 11 }]);
+    expect(season.splits).toEqual([{ season: 3, ...split }]);
+
+    await putSplits([]);
+    expect((await librarySeason()).episodes).toMatchObject([{ episode: 10 }]);
+    expect((await librarySeason()).splits).toEqual([]);
+  });
+
+  it('never moves a rule saved without releaseNumbering', async () => {
+    await saveTen();
+    await putSplits([{ episode: 9, parts: 2, separate: true }]);
+    expect((await librarySeason()).episodes).toMatchObject([{ episode: 10 }]);
+  });
+
+  it('rejects malformed splits and unknown titles', async () => {
+    const split = { episode: 9, parts: 2, separate: true };
+    expect((await putSplits([split, split])).statusCode).toBe(400);
+    expect((await putSplits([{ ...split, parts: 0 }])).statusCode).toBe(400);
+    titleId = '00000000-0000-0000-0000-000000000000';
+    expect((await putSplits([split])).statusCode).toBe(404);
+  });
+
+  it('does not call part 2 owned because part 1 or the next release is', async () => {
+    await saveTen(true);
+    await putSplits([{ episode: 9, parts: 2, separate: true }]);
+    await pool.query(
+      `insert into feed_entries (topic_id, title_id, raw_title, url, last_updated) values
+       (1, $1, 'Ставка на любовь 3 сезон: 9 выпуск 2 часть [2026]', 'https://example.test/1', now()),
+       (2, $1, 'Ставка на любовь 3 сезон: 10 выпуск [2026]', 'https://example.test/2', now()),
+       (3, $1, 'Ставка на любовь 3 сезон: 11 выпуск [2026]', 'https://example.test/3', now())`,
+      [titleId],
+    );
+    const feed = (await app.inject({ method: 'GET', url: '/api/feed', headers })).json() as {
+      topicId: number;
+      alreadyInLibrary: boolean;
+      part: unknown;
+    }[];
+    const owned = Object.fromEntries(feed.map((e) => [e.topicId, e.alreadyInLibrary]));
+    expect(owned).toEqual({ 1: false, 2: true, 3: false });
+    expect(feed.find((e) => e.topicId === 1)?.part).toEqual({ from: 2, to: 2 });
   });
 });
 
