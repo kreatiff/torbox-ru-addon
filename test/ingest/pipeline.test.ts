@@ -597,6 +597,22 @@ describe.skipIf(!hasTestDb)('runIngest (Milestone 1 scope)', () => {
     expect(Number(activityAfterSecondRun.rows[0].count)).toBe(5);
   });
 
+  it('never learns a split from a feed title alone', async () => {
+    await pool.query(`insert into titles (name_ru) values ('Большой куш')`);
+    stubTorboxApi({
+      mylist: [{ id: 9, hash: 'hash-h', name: 'Show', files: [] }],
+      feedXml: `<feed><entry>
+        <id>tag:rto.feed,2026-08-03:/t/1</id>
+        <link href="https://rutracker.org/forum/viewtopic.php?t=1" />
+        <updated>2026-08-03T09:44:54+00:00</updated>
+        <title>Большой куш 2 сезон: 2 выпуск 3 часть [2026, WEBRip]</title>
+      </entry></feed>`,
+    });
+
+    expect((await runIngest()).feedEntriesMatched).toBe(1);
+    expect((await pool.query('select * from season_splits')).rows).toEqual([]);
+  });
+
   it('does not store unmatched feed entries by default', async () => {
     // No titles inserted at all -- every one of the fixture's 50 entries is
     // unmatched.

@@ -28,6 +28,11 @@ export interface ReleaseEntry {
   absolute: boolean;
 }
 
+/** Names come from strangers, so a part number above this is treated as a
+ * misread rather than a reason to renumber the season. A human can still
+ * enter a bigger split in the Library. */
+export const MAX_LEARNED_PARTS = 4;
+
 /** Release (episode, part) -> provider episode number. */
 export function toProviderEpisode(
   season: number,
@@ -43,7 +48,8 @@ export function toProviderEpisode(
     if (split.episode < episode && split.separate) result += split.parts - 1;
   }
   const partsAreSeparate = own ? own.separate && own.parts > 1 : true;
-  return part !== null && partsAreSeparate ? result + part - 1 : result;
+  const plausible = part !== null && part <= Math.max(own?.parts ?? 0, MAX_LEARNED_PARTS);
+  return plausible && partsAreSeparate ? result + part - 1 : result;
 }
 
 /**
@@ -65,7 +71,7 @@ export function learnSplits(
   for (const e of entries) {
     if (e.absolute) continue;
     maxEpisode.set(e.season, Math.max(maxEpisode.get(e.season) ?? 0, e.episode));
-    if (e.part === null) continue;
+    if (e.part === null || e.part > MAX_LEARNED_PARTS) continue;
     const key = `${e.season}:${e.episode}`;
     const parts = Math.max(2, e.part, bySeasonEpisode.get(key)?.parts ?? 0);
     bySeasonEpisode.set(key, { season: e.season, episode: e.episode, parts, separate: true });

@@ -2,7 +2,6 @@ import { parseTorrent, parseEpisodeSource } from '../extract/cascade.js';
 import { normalise } from '../normalize/normalise.js';
 import { parseEpisodePart } from '../extract/part.js';
 import { episodeWords } from '../extract/vocabulary.js';
-import type { SeasonSplit } from '../resolve/splits.js';
 
 export interface FeedEntrySeasonEpisode {
   season: number | null;
@@ -64,13 +63,4 @@ export function parseFeedEntrySeasonEpisode(rawTitle: string): FeedEntrySeasonEp
     return { season, episode: packEnd, isPack: true };
   }
   return { season, episode: parseEpisodeSource(source, torrentParse).episode };
-}
-
-/** The split a feed title reveals, if any ("9 выпуск 1 часть" -> 9 is split). */
-export function splitsFromFeedTitle(rawTitle: string): SeasonSplit[] {
-  const { season, episode, part } = parseFeedEntrySeasonEpisode(rawTitle);
-  if (season === null || episode === null || !part) {
-    return [];
-  }
-  return [{ season, episode, parts: Math.max(2, part.to), separate: true }];
 }

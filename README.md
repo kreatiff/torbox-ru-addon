@@ -318,7 +318,7 @@ up automatically rather than left behind).
 
 **Split episodes.** When a release ships one episode as "9 выпуск 1 часть" and
 "2 часть", each part is mapped to its own TMDB episode and later episodes move up
-to match. Splits are picked up from file and feed names; use **Edit splits** under
+to match. Splits are picked up from the names of torrents you've added; use **Edit splits** under
 a season in the Library to correct them.
 
 Titles carry `tmdb_id`/`imdb_id`/`tvdb_id` together, not just one provider id,

@@ -38,7 +38,7 @@ import { logActivity } from '../db/repositories/activityLogRepo.js';
 import { proposeRule } from '../resolve/proposeRule.js';
 import { upsertRule } from '../db/repositories/rulesRepo.js';
 import { listSplitsForTitle } from '../db/repositories/seasonSplitsRepo.js';
-import { rebuildAllMappings, rebuildMappingsForRule, recordLearnedSplits } from './materialize.js';
+import { rebuildAllMappings, rebuildMappingsForRule } from './materialize.js';
 import { isVideoFile } from './isVideoFile.js';
 import type { ProviderSeasonRow } from '../db/schema.types.js';
 import type { TitleMatch } from '../resolve/confidence.js';
@@ -49,7 +49,7 @@ import {
   type TmdbSearchResult,
 } from '../metadata/tmdb.js';
 import { extractEpisodes, type LlmExtraction } from '../llm/opencodeZen.js';
-import { fetchFeed, matchEntries, splitsFromFeedTitle } from '../rutracker/index.js';
+import { fetchFeed, matchEntries } from '../rutracker/index.js';
 
 export interface IngestSummary {
   webdavRefreshed: boolean;
@@ -281,11 +281,6 @@ async function pollFeed(): Promise<{ feedEntriesMatched: number; feedEntriesNew:
       url: entry.url,
       lastUpdated: entry.updatedAt,
     });
-    if (titleId !== null) {
-      // The feed often shows "9 выпуск 1 часть" before anything is
-      // downloaded; knowing early keeps the next episodes' numbers right.
-      await recordLearnedSplits(titleId, splitsFromFeedTitle(entry.rawTitle));
-    }
   }
 
   // Discord notification: reuses notified_at exactly as designed (see the

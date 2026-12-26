@@ -161,6 +161,15 @@ describe('learnSplits', () => {
     ]);
   });
 
+  it('ignores an implausibly high part, but honours one a human entered', () => {
+    expect(learnSplits([entry(9, 4)], null)[0]?.parts).toBe(4);
+    expect(learnSplits([entry(9, 5)], null)).toEqual([]);
+    expect(toProviderEpisode(3, 9, 5, [])).toBe(9);
+    const manual = [{ season: 3, episode: 9, parts: 6, separate: true }];
+    expect(toProviderEpisode(3, 9, 5, manual)).toBe(13);
+    expect(toProviderEpisode(3, 10, null, manual)).toBe(15);
+  });
+
   it('shares one episode when a complete pack leaves the provider no room for parts', () => {
     expect(learnSplits(complete, 'Шоу 12 из 12', 12)[0]?.separate).toBe(false);
     expect(learnSplits(complete, 'Шоу 12 из 12', 13)[0]?.separate).toBe(true);
