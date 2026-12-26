@@ -12,6 +12,7 @@ function toMapping(row: MappingRow): Mapping {
     titleId: row.title_id,
     season: row.season,
     episode: row.episode,
+    ...(row.part === null ? {} : { part: row.part }),
     ruleId: row.rule_id,
   };
 }
@@ -29,14 +30,15 @@ export async function replaceMappingsForRule(ruleId: string, mappings: Mapping[]
       return;
     }
     await client.query(
-      `insert into mappings (file_id, title_id, season, episode, rule_id)
-       select * from unnest($1::bigint[], $2::uuid[], $3::int[], $4::int[], $5::uuid[])`,
+      `insert into mappings (file_id, title_id, season, episode, rule_id, part)
+       select * from unnest($1::bigint[], $2::uuid[], $3::int[], $4::int[], $5::uuid[], $6::int[])`,
       [
         mappings.map((m) => m.fileId),
         mappings.map((m) => m.titleId),
         mappings.map((m) => m.season),
         mappings.map((m) => m.episode),
         mappings.map((m) => m.ruleId),
+        mappings.map((m) => m.part ?? null),
       ],
     );
   });
@@ -62,7 +64,7 @@ export async function findMappingsForEpisode(
   episode: number,
 ): Promise<Mapping[]> {
   const result = await pool.query(
-    'select * from mappings where title_id = $1 and season = $2 and episode = $3 order by file_id',
+    'select * from mappings where title_id = $1 and season = $2 and episode = $3 order by part nulls first, file_id',
     [titleId, season, episode],
   );
   return result.rows.map((row) => toMapping(mappingRowSchema.parse(row)));
@@ -74,16 +76,24 @@ export async function findMappingsForEpisode(
  * an entire page of feed entries rather than one per row: the caller
  * intersects this set against each entry's own (titleId, season, episode)
  * key (`${titleId}:${season}:${episode}`) computed from its raw title.
+ * Each episode also gets a second key saying what is held: `...:<part>` for
+ * one part of a split episode, `...:whole` otherwise -- so holding part 1
+ * doesn't make part 2 look owned when both share an episode.
  */
 export async function listMappedEpisodeKeys(titleIds: string[]): Promise<Set<string>> {
   if (titleIds.length === 0) {
     return new Set();
   }
   const result = await pool.query(
-    'select distinct title_id, season, episode from mappings where title_id = any($1)',
+    'select distinct title_id, season, episode, part from mappings where title_id = any($1)',
     [titleIds],
   );
-  return new Set(result.rows.map((row) => `${row.title_id}:${row.season}:${row.episode}`));
+  return new Set(
+    result.rows.flatMap((row) => {
+      const key = `${row.title_id}:${row.season}:${row.episode}`;
+      return [key, `${key}:${row.part ?? 'whole'}`];
+    }),
+  );
 }
 
 /**

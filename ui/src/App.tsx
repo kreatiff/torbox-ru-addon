@@ -40,6 +40,7 @@ import { apiFetch } from './api.js';
 // imported, to avoid needing the backend's node_modules to build the UI.
 import { expandRule } from '../../src/resolve/expandRule.ts';
 import type { RuleFile, Mapping, Rule, RuleException } from '../../src/resolve/types.ts';
+import type { SeasonSplit } from '../../src/resolve/splits.ts';
 
 // --- API response / request shapes (mirrors src/http/routes/api/index.ts) ---
 interface TmdbSearchResult {
@@ -71,6 +72,7 @@ interface ExistingRule {
   startEpisode: number;
   absoluteOffset: number | null;
   exceptions: Record<string, RuleException>;
+  releaseNumbering: boolean;
   title: {
     id: string;
     tmdbId: number | null;
@@ -99,6 +101,7 @@ interface QueueItem {
     startEpisode: number;
     absoluteOffset: number | null;
     exceptions: Record<string, RuleException>;
+    releaseNumbering: boolean;
     // Only set once the LLM/regex proposal resolved to a known or
     // TMDB-found title -- expandRule requires a resolved title to run at
     // all (see proposeRule.ts), so a null here means there is nothing safe
@@ -141,6 +144,7 @@ interface SaveRuleBody {
   startEpisode: number;
   absoluteOffset?: number | null;
   exceptions: Record<string, RuleException>;
+  releaseNumbering: boolean;
   title?: {
     tmdbId?: number | null;
     nameRu: string;
@@ -181,6 +185,7 @@ interface PreviewResponse {
     startEpisode: number;
     absoluteOffset: number | null;
     exceptions: Record<string, RuleException>;
+    releaseNumbering: boolean;
   };
   title: {
     id: string;
@@ -210,6 +215,7 @@ interface LibrarySeason {
   mappedEpisodesCount: number;
   totalEpisodesCount: number | null;
   episodes: LibraryEpisode[];
+  splits: SeasonSplit[];
   rules: LibraryRule[];
 }
 
@@ -329,6 +335,7 @@ interface FeedItem {
   downloadedAt: string | null;
   season: number | null;
   episode: number | null;
+  part: { from: number; to: number } | null;
   alreadyInLibrary: boolean;
 }
 
@@ -808,6 +815,7 @@ function AdminApp() {
                 startEpisode: target.proposal.startEpisode,
                 absoluteOffset: target.proposal.absoluteOffset,
                 exceptions: target.proposal.exceptions,
+                releaseNumbering: target.proposal.releaseNumbering,
                 titleId: target.proposal.titleId,
               });
             }
@@ -1267,6 +1275,15 @@ function LabellerView({
   // exceptions map: record of fileId (string) to Exception value
   const [exceptions, setExceptions] = useState<Record<string, RuleException>>({});
 
+  // Whether the numbers entered here are the release's own, so that split
+  // episodes ("9 выпуск 1/2 часть") move the ones after them.
+  const [releaseNumbering, setReleaseNumbering] = useState(true);
+  const { data: knownSplits } = useQuery<SeasonSplit[]>({
+    queryKey: ['titleSplits', selectedShow?.titleId],
+    queryFn: () => apiFetch<SeasonSplit[]>(`/api/titles/${selectedShow?.titleId}/splits`),
+    enabled: Boolean(selectedShow?.titleId),
+  });
+
   // Last "Preview with AI" result, shown as a reasoning/confidence banner
   // above the (already-existing) live preview table below -- cleared
   // whenever a fresh preview is requested so a stale reasoning string never
@@ -1289,6 +1306,7 @@ function LabellerView({
       setStartEpisode(data.proposal.startEpisode);
       setAbsoluteOffset(data.proposal.absoluteOffset);
       setExceptions(data.proposal.exceptions);
+      setReleaseNumbering(data.proposal.releaseNumbering);
       setSelectedShow(
         data.title
           ? {
@@ -1341,6 +1359,7 @@ function LabellerView({
       setStartEpisode(editingRule.startEpisode);
       setAbsoluteOffset(editingRule.absoluteOffset);
       setExceptions(editingRule.exceptions);
+      setReleaseNumbering(editingRule.releaseNumbering);
       setSelectedShow({
         titleId: editingRule.title.id,
         tmdbId: editingRule.title.tmdbId,
@@ -1382,6 +1401,7 @@ function LabellerView({
     source: 'manual',
     proposalReason: null,
     torrentName: details.rawNameAtIngest,
+    releaseNumbering,
   };
 
   // Convert files to RuleFile schema shape
@@ -1395,7 +1415,7 @@ function LabellerView({
   let previewMappings: Mapping[] = [];
   let previewError: string | null = null;
   try {
-    previewMappings = expandRule(rule, ruleFiles);
+    previewMappings = expandRule(rule, ruleFiles, knownSplits ?? []);
   } catch (err) {
     previewError = err instanceof Error ? err.message : 'Error executing rule preview.';
   }
@@ -1423,6 +1443,7 @@ function LabellerView({
       startEpisode,
       absoluteOffset,
       exceptions,
+      releaseNumbering,
       // A titleId carried over from editing (show unchanged) skips
       // re-resolving external ids from TMDB server-side; picking a
       // different show via search always goes through `title` instead,
@@ -1441,7 +1462,12 @@ function LabellerView({
     });
   };
 
-  const setException = (fileId: number, value: 'none' | 'ignore' | 'custom', customEp?: number) => {
+  const setException = (
+    fileId: number,
+    value: 'none' | 'ignore' | 'custom',
+    customEp?: number,
+    part?: number,
+  ) => {
     setExceptions((prev) => {
       const copy = { ...prev };
       if (value === 'none') {
@@ -1449,7 +1475,7 @@ function LabellerView({
       } else if (value === 'ignore') {
         copy[String(fileId)] = 'ignore';
       } else if (value === 'custom' && customEp !== undefined) {
-        copy[String(fileId)] = { season, episode: customEp };
+        copy[String(fileId)] = { season, episode: customEp, ...(part ? { part } : {}) };
       }
       return copy;
     });
@@ -1787,6 +1813,24 @@ function LabellerView({
           </div>
         </div>
 
+        <label
+          style={{ display: 'flex', gap: '8px', alignItems: 'flex-start', marginTop: '16px' }}
+        >
+          <input
+            type="checkbox"
+            checked={releaseNumbering}
+            onChange={(e) => setReleaseNumbering(e.target.checked)}
+            style={{ width: 'auto', marginTop: '3px' }}
+          />
+          <span style={{ fontSize: '13px' }}>
+            Use the release&apos;s episode numbers
+            <span style={{ display: 'block', fontSize: '12px', color: 'var(--text-muted)' }}>
+              Episodes after a split one (part 1, part 2) are moved up to match TMDB. Turn off if
+              the numbers here are already TMDB&apos;s.
+            </span>
+          </span>
+        </label>
+
         {/* Live Preview Table */}
         <div
           style={{
@@ -1833,6 +1877,12 @@ function LabellerView({
                             <span className="mono" style={{ color: 'var(--accent-info)' }}>
                               S{String(resolvedMapping.season).padStart(2, '0')}E
                               {String(resolvedMapping.episode).padStart(2, '0')}
+                              {resolvedMapping.part ? (
+                                <span style={{ color: 'var(--text-muted)', fontWeight: 'normal' }}>
+                                  {' '}
+                                  part {resolvedMapping.part}
+                                </span>
+                              ) : null}
                             </span>
                           ) : exceptionVal === 'ignore' ? (
                             <span className="badge neutral">IGNORED</span>
@@ -1864,15 +1914,44 @@ function LabellerView({
                             </select>
 
                             {typeof exceptionVal === 'object' && exceptionVal !== null && (
-                              <input
-                                type="number"
-                                min={1}
-                                value={exceptionVal.episode}
-                                onChange={(e) =>
-                                  setException(file.id, 'custom', parseInt(e.target.value, 10) || 1)
-                                }
-                                style={{ width: '60px', padding: '4px' }}
-                              />
+                              <>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  aria-label={releaseNumbering ? 'Release episode' : 'Episode'}
+                                  title={releaseNumbering ? 'Release episode' : 'Episode'}
+                                  value={exceptionVal.episode}
+                                  onChange={(e) =>
+                                    setException(
+                                      file.id,
+                                      'custom',
+                                      parseInt(e.target.value, 10) || 1,
+                                      exceptionVal.part,
+                                    )
+                                  }
+                                  style={{ width: '60px', padding: '4px' }}
+                                />
+                                {releaseNumbering && (
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={9}
+                                    aria-label="Part"
+                                    title="Part of a split episode. Leave empty to read it from the file name."
+                                    placeholder="part"
+                                    value={exceptionVal.part ?? ''}
+                                    onChange={(e) =>
+                                      setException(
+                                        file.id,
+                                        'custom',
+                                        exceptionVal.episode,
+                                        parseInt(e.target.value, 10) || undefined,
+                                      )
+                                    }
+                                    style={{ width: '56px', padding: '4px' }}
+                                  />
+                                )}
+                              </>
                             )}
                           </div>
                         </td>
@@ -2147,6 +2226,173 @@ function TitleFormModal({ mode, initial, isSubmitting, onClose, onSubmit }: Titl
   );
 }
 
+// --- SPLIT EPISODES (per season, inside a Library card) ---
+// Which release episodes come out in several parts. Mostly learned from file
+// and feed names; editable for the cases where the guess is wrong.
+interface SeasonSplitsProps {
+  titleId: string;
+  season: number;
+  splits: SeasonSplit[];
+}
+function SeasonSplits({ titleId, season, splits }: SeasonSplitsProps) {
+  const queryClient = useQueryClient();
+  const [draft, setDraft] = useState<SeasonSplit[] | null>(null);
+  const save = useMutation({
+    mutationFn: (rows: SeasonSplit[]) =>
+      apiFetch<{ success: boolean }>(`/api/titles/${titleId}/seasons/${season}/splits`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          splits: rows.map(({ episode, parts, separate }) => ({ episode, parts, separate })),
+        }),
+      }),
+    onSuccess: () => {
+      setDraft(null);
+      queryClient.invalidateQueries({ queryKey: ['library'] });
+      queryClient.invalidateQueries({ queryKey: ['titleSplits'] });
+      queryClient.invalidateQueries({ queryKey: ['feed'] });
+    },
+  });
+
+  if (!draft) {
+    return (
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '6px',
+          marginTop: '8px',
+          fontSize: '11px',
+          color: 'var(--text-muted)',
+        }}
+      >
+        {splits.length === 0 ? (
+          <span>No split episodes</span>
+        ) : (
+          <>
+            <span>Split:</span>
+            {splits.map((s) => (
+              <span
+                key={s.episode}
+                className="badge neutral"
+                style={{ fontSize: '10px' }}
+                title={
+                  s.separate
+                    ? 'TMDB numbers each part, so later episodes move up'
+                    : 'TMDB lists this once; all parts share one episode'
+                }
+              >
+                Ep {s.episode}: {s.parts} parts{s.separate ? '' : ', shared'}
+              </span>
+            ))}
+          </>
+        )}
+        <button
+          className="btn btn-secondary"
+          style={{ marginLeft: 'auto', padding: '2px 8px', fontSize: '11px' }}
+          aria-label={`Edit split episodes for season ${season}`}
+          onClick={() => setDraft(splits)}
+        >
+          Edit splits
+        </button>
+      </div>
+    );
+  }
+
+  const update = (index: number, patch: Partial<SeasonSplit>) =>
+    setDraft(draft.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  const hasDuplicate = new Set(draft.map((s) => s.episode)).size !== draft.length;
+  const nextEpisode = draft.reduce((max, s) => Math.max(max, s.episode), 0) + 1;
+
+  return (
+    <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+      {draft.map((row, i) => (
+        <div
+          key={i}
+          style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', flexWrap: 'wrap' }}
+        >
+          <label>
+            Release ep{' '}
+            <input
+              type="number"
+              min={1}
+              value={row.episode}
+              onChange={(e) => update(i, { episode: parseInt(e.target.value, 10) || 1 })}
+              style={{ width: '52px', padding: '2px 4px' }}
+            />
+          </label>
+          <label>
+            Parts{' '}
+            <input
+              type="number"
+              min={2}
+              max={9}
+              value={row.parts}
+              onChange={(e) =>
+                update(i, { parts: Math.min(9, Math.max(2, parseInt(e.target.value, 10) || 2)) })
+              }
+              style={{ width: '44px', padding: '2px 4px' }}
+            />
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <input
+              type="checkbox"
+              checked={row.separate}
+              onChange={(e) => update(i, { separate: e.target.checked })}
+              style={{ width: 'auto' }}
+            />
+            TMDB numbers each part
+          </label>
+          <button
+            className="icon-btn icon-btn-neutral"
+            aria-label={`Remove split for episode ${row.episode}`}
+            onClick={() => setDraft(draft.filter((_, j) => j !== i))}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      ))}
+      {hasDuplicate && (
+        <span style={{ fontSize: '11px', color: 'var(--accent-danger)' }}>
+          Each episode can only be listed once.
+        </span>
+      )}
+      {save.isError && (
+        <span style={{ fontSize: '11px', color: 'var(--accent-danger)' }}>
+          Could not save: {save.error.message}
+        </span>
+      )}
+      <div style={{ display: 'flex', gap: '6px' }}>
+        <button
+          className="btn btn-secondary"
+          style={{ padding: '2px 8px', fontSize: '11px' }}
+          onClick={() =>
+            setDraft([...draft, { season, episode: nextEpisode, parts: 2, separate: true }])
+          }
+        >
+          Add split
+        </button>
+        <button
+          className="btn btn-secondary"
+          style={{ marginLeft: 'auto', padding: '2px 8px', fontSize: '11px' }}
+          onClick={() => setDraft(null)}
+        >
+          Cancel
+        </button>
+        <button
+          className="btn btn-primary"
+          style={{ padding: '2px 8px', fontSize: '11px' }}
+          disabled={save.isPending || hasDuplicate}
+          onClick={() => save.mutate(draft)}
+        >
+          {save.isPending ? 'Saving…' : 'Save splits'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // --- LIBRARY VIEW ---
 interface LibraryViewProps {
   library: LibraryItem[];
@@ -2315,6 +2561,12 @@ function LibraryView({ library, isLoading, onEditRule, onAddTitle, onEditTitle }
                         </span>
                       </div>
                       <div className="episode-grid">{boxes}</div>
+                      <SeasonSplits
+                        key={JSON.stringify(season.splits)}
+                        titleId={show.id}
+                        season={season.seasonNumber}
+                        splits={season.splits}
+                      />
                       {season.rules.length > 0 && (
                         <div
                           style={{
@@ -2751,6 +3003,9 @@ function FeedView({ feed, isLoading, downloadFeedEntry, matchFeedEntry, library 
                           {item.season !== null && item.episode !== null && (
                             <span className="mono" style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
                               S{String(item.season).padStart(2, '0')}E{String(item.episode).padStart(2, '0')}
+                              {item.part
+                                ? ` part ${item.part.from}${item.part.to > item.part.from ? `-${item.part.to}` : ''}`
+                                : ''}
                             </span>
                           )}
                           {item.alreadyInLibrary && (

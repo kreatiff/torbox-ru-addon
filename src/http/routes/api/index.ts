@@ -18,6 +18,9 @@ import {
   listFeedEntries,
   setTitleId,
   listMappedEpisodeKeys,
+  listSplitsForTitle,
+  listSplitsForTitles,
+  replaceSeasonSplits,
   deleteTorrent,
   deleteGoneTorrents,
   listRecentActivity,
@@ -30,10 +33,11 @@ import {
   resolveTitleIds,
 } from '../../../metadata/tmdb.js';
 import { runIngestDeduped, resolveTitleMatch } from '../../../ingest/pipeline.js';
-import { rebuildMappingsForRule } from '../../../ingest/materialize.js';
+import { rebuildMappingsForRule, rebuildMappingsForTitle } from '../../../ingest/materialize.js';
 import { downloadFeedEntry } from '../../../ingest/downloadFeedEntry.js';
 import { parseFeedEntrySeasonEpisode } from '../../../rutracker/index.js';
 import { naturalCompare } from '../../../extract/naturalSort.js';
+import { toProviderEpisode } from '../../../resolve/splits.js';
 import { MEDIUM_SCORE_THRESHOLD } from '../../../resolve/confidence.js';
 import { proposeRule } from '../../../resolve/proposeRule.js';
 import { extractEpisodes } from '../../../llm/opencodeZen.js';
@@ -60,7 +64,11 @@ const saveRuleBodySchema = z.object({
       z.string(),
       z.union([
         z.literal('ignore'),
-        z.object({ season: z.number().int(), episode: z.number().int() }),
+        z.object({
+          season: z.number().int(),
+          episode: z.number().int(),
+          part: z.number().int().min(1).max(9).optional(),
+        }),
       ]),
     )
     .default({}),
@@ -81,6 +89,22 @@ const saveRuleBodySchema = z.object({
   // below clean up the old row if the edit also changed the season.
   ruleId: z.string().optional(),
   torrentName: z.string().optional(),
+  // Whether episode numbers are the release's own (split episodes then shift
+  // them) or already TMDB's. Defaults to the latter: never move numbers a
+  // client didn't say were movable.
+  releaseNumbering: z.boolean().default(false),
+});
+
+const seasonSplitsBodySchema = z.object({
+  splits: z
+    .array(
+      z.object({
+        episode: z.number().int().positive(),
+        parts: z.number().int().min(1).max(9),
+        separate: z.boolean(),
+      }),
+    )
+    .refine((s) => new Set(s.map((x) => x.episode)).size === s.length, 'duplicate episode'),
 });
 
 // Body for POST /titles and PATCH /titles/:id -- manual Library entry, kept
@@ -140,6 +164,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
               r.id as rule_id, r.season as rule_season, r.numbering as rule_numbering,
               r.sort as rule_sort, r.start_episode as rule_start_episode,
               r.absolute_offset as rule_absolute_offset, r.exceptions as rule_exceptions,
+              r.release_numbering as rule_release_numbering,
               r.confidence as rule_confidence, r.proposal_reason, r.torrent_name,
               ti.id as title_id, ti.tmdb_id, ti.imdb_id, ti.tvdb_id, ti.name_ru, ti.name_en,
               ti.year, ti.poster_url
@@ -190,6 +215,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
           startEpisode: row.rule_start_episode ?? 1,
           absoluteOffset: row.rule_absolute_offset ?? null,
           exceptions: row.rule_exceptions ?? {},
+          releaseNumbering: row.rule_release_numbering ?? true,
           // Null when the LLM/regex proposal has no resolved title match
           // yet (or no rule exists at all) -- callers must not fabricate a
           // title in that case; route to the Labeller instead.
@@ -244,7 +270,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     // fresh rules for not-yet-mapped torrents from the Queue.
     const rulesResult = await pool.query(
       `select r.id, r.season, r.numbering, r.sort, r.start_episode, r.absolute_offset, r.exceptions,
-              t.id as title_id, t.tmdb_id, t.imdb_id, t.tvdb_id, t.name_ru, t.name_en, t.year, t.poster_url
+              r.release_numbering, t.id as title_id, t.tmdb_id, t.imdb_id, t.tvdb_id, t.name_ru, t.name_en, t.year, t.poster_url
        from rules r
        join titles t on t.id = r.title_id
        where r.torrent_hash = $1
@@ -259,6 +285,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
       startEpisode: row.start_episode,
       absoluteOffset: row.absolute_offset,
       exceptions: row.exceptions,
+      releaseNumbering: row.release_numbering,
       title: {
         id: row.title_id,
         tmdbId: row.tmdb_id,
@@ -359,6 +386,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
         startEpisode: proposal.startEpisode,
         absoluteOffset: proposal.absoluteOffset,
         exceptions: proposal.exceptions,
+        releaseNumbering: proposal.releaseNumbering ?? false,
       },
       title: resolution
         ? {
@@ -530,17 +558,17 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
   app.post('/rules', async (request, reply) => {
     const body = saveRuleBodySchema.parse(request.body);
 
-    // 'parsed' is now implemented (Milestone 5). It needs a stored torrent_name
-    // so expandRule can re-run the extractor cascade; when a human edits an
-    // existing rule we copy it from the raw ingest snapshot.
+    // 'parsed' needs a stored torrent_name so expandRule can re-run the
+    // extractor cascade, and every mode reads the part of a split episode
+    // from it -- copied from the raw ingest snapshot when not supplied.
     let torrentName = body.torrentName;
-    if (body.numbering === 'parsed' && !torrentName) {
+    if (!torrentName) {
       const torrentResult = await pool.query(
         'select raw_name_at_ingest from torrents where hash = $1',
         [body.torrentHash],
       );
       torrentName = torrentResult.rows[0]?.raw_name_at_ingest ?? null;
-      if (!torrentName) {
+      if (body.numbering === 'parsed' && !torrentName) {
         return reply.code(400).send({
           error: "numbering 'parsed' requires the torrent name to be available",
         });
@@ -645,6 +673,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
       source: 'manual',
       proposalReason: null,
       torrentName: torrentName ?? null,
+      releaseNumbering: body.releaseNumbering,
     });
 
     // Rebuild mappings for this rule. The rule is already committed at this
@@ -666,9 +695,34 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
     return { success: true, rule };
   });
 
+  // GET /api/titles/:id/splits - Known split episodes, for the Labeller's
+  // client-side preview.
+  app.get('/titles/:id/splits', async (request, _reply) => {
+    const { id } = request.params as { id: string };
+    return listSplitsForTitle(id);
+  });
+
+  // PUT /api/titles/:id/seasons/:season/splits - Replace one season's split
+  // episodes and renumber everything already mapped for the title.
+  app.put('/titles/:id/seasons/:season/splits', async (request, reply) => {
+    const { id, season: seasonRaw } = request.params as { id: string; season: string };
+    const season = Number(seasonRaw);
+    const body = seasonSplitsBodySchema.safeParse(request.body);
+    if (!Number.isInteger(season) || season < 0 || !body.success) {
+      return reply.code(400).send({ success: false, error: 'Invalid season or splits' });
+    }
+    if (!(await getTitleById(id))) {
+      return reply.code(404).send({ success: false, error: 'Title not found' });
+    }
+    await replaceSeasonSplits(id, season, body.data.splits);
+    await rebuildMappingsForTitle(id);
+    return { success: true };
+  });
+
   // GET /api/library - Grouped titles + seasons + episode coverage grid
   app.get('/library', async (_request, _reply) => {
     const titles = await listTitlesWithSeasons();
+    const splitsByTitle = await listSplitsForTitles(titles.map((t) => t.id));
 
     const result = await Promise.all(
       titles.map(async (t) => {
@@ -702,6 +756,9 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
               mappedEpisodesCount: s.mappedEpisodesCount,
               totalEpisodesCount: s.totalEpisodesCount,
               episodes,
+              splits: (splitsByTitle.get(t.id) ?? []).filter(
+                (split) => split.season === s.seasonNumber && split.parts > 1,
+              ),
               rules: rulesResult.rows.map((r) => ({
                 id: r.id,
                 torrentHash: r.torrent_hash,
@@ -832,14 +889,26 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
       ...new Set(entries.map((e) => e.titleId).filter((id): id is string => id !== null)),
     ];
     const mappedKeys = await listMappedEpisodeKeys(matchedTitleIds);
+    const splitsByTitle = await listSplitsForTitles(matchedTitleIds);
 
     return entries.map((e) => {
-      const { season, episode } = parseFeedEntrySeasonEpisode(e.rawTitle);
-      const alreadyInLibrary =
-        e.titleId !== null &&
-        season !== null &&
-        episode !== null &&
-        mappedKeys.has(`${e.titleId}:${season}:${episode}`);
+      const { season, episode, part, isPack } = parseFeedEntrySeasonEpisode(e.rawTitle);
+      let alreadyInLibrary = false;
+      if (e.titleId !== null && season !== null && episode !== null) {
+        const splits = splitsByTitle.get(e.titleId) ?? [];
+        // A pack is judged by its last episode, so by that one's last part.
+        const lastPart =
+          part?.to ??
+          (isPack
+            ? splits.find((s) => s.season === season && s.episode === episode && s.parts > 1)?.parts
+            : undefined);
+        const mapped = toProviderEpisode(season, episode, lastPart ?? null, splits);
+        const key = `${e.titleId}:${season}:${mapped}`;
+        alreadyInLibrary =
+          lastPart === undefined
+            ? mappedKeys.has(key)
+            : mappedKeys.has(`${key}:${lastPart}`) || mappedKeys.has(`${key}:whole`);
+      }
       return {
         topicId: e.topicId,
         titleId: e.titleId,
@@ -852,6 +921,7 @@ export async function apiRoutes(app: FastifyInstance): Promise<void> {
         downloadedAt: e.downloadedAt,
         season,
         episode,
+        part: part ?? null,
         alreadyInLibrary,
       };
     });

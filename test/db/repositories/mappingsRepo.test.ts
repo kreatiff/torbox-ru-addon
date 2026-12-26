@@ -72,7 +72,12 @@ describe.skipIf(!hasTestDb)('mappingsRepo', () => {
     ]);
 
     const keys = await listMappedEpisodeKeys([titleId]);
-    expect(keys).toEqual(new Set([`${titleId}:2:5`, `${titleId}:2:6`]));
+    expect(keys).toEqual(new Set([
+        `${titleId}:2:5`,
+        `${titleId}:2:5:whole`,
+        `${titleId}:2:6`,
+        `${titleId}:2:6:whole`,
+      ]));
 
     const otherTitleId = '00000000-0000-0000-0000-000000000000';
     expect(await listMappedEpisodeKeys([otherTitleId])).toEqual(new Set());

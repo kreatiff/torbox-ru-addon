@@ -1,6 +1,8 @@
 import type { RuleException, RuleProposal } from './types.js';
 import { MEDIUM_SCORE_THRESHOLD, type TitleMatch } from './confidence.js';
 import type { LlmExtraction } from '../llm/opencodeZen.js';
+import { expandRule, toReleaseEntries } from './expandRule.js';
+import { learnSplits, mergeSplits } from './splits.js';
 
 export interface TorrentInput {
   hash: string;
@@ -37,35 +39,53 @@ function buildExceptions(
   llm: LlmExtraction,
 ): { exceptions: Record<string, RuleException>; allCovered: boolean } {
   const videoFiles = files.filter((f) => f.isVideo);
-  const episodeByFileId = new Map(llm.files.map((f) => [f.fileId, f.episode]));
+  const byFileId = new Map(llm.files.map((f) => [f.fileId, f]));
 
   const exceptions: Record<string, RuleException> = {};
   let allCovered = true;
   for (const file of videoFiles) {
-    if (!episodeByFileId.has(file.id)) {
+    const extracted = byFileId.get(file.id);
+    if (!extracted) {
       allCovered = false;
       continue;
     }
-    const episode = episodeByFileId.get(file.id) ?? null;
-    exceptions[String(file.id)] = episode === null ? 'ignore' : { season: llm.season, episode };
+    const { episode, part } = extracted;
+    exceptions[String(file.id)] =
+      episode === null
+        ? 'ignore'
+        : { season: llm.season, episode, ...(part ? { part } : {}) };
   }
   return { exceptions, allCovered };
 }
 
 /**
  * Sanity check against cached provider (TMDB) season data, when available:
- * every non-null episode the LLM assigned should be a real episode of that
- * season. Returns true (pass) when there's no provider data to check
- * against at all -- this is a floor against LLM hallucination, not a
- * requirement that provider data exist.
+ * every episode the proposal would map to -- after split episodes are
+ * accounted for -- should be a real episode of that season. Returns true
+ * (pass) when there's no provider data to check against at all -- this is a
+ * floor against LLM hallucination, not a requirement that provider data exist.
  */
-function episodesWithinProvider(llm: LlmExtraction, titleMatch: TitleMatch | null): boolean {
-  const providerSeason = titleMatch?.seasons.find((s) => s.season === llm.season);
-  if (!providerSeason || providerSeason.episodes.length === 0) {
+function episodesWithinProvider(
+  proposal: RuleProposal,
+  files: FileInput[],
+  titleMatch: TitleMatch | null,
+): boolean {
+  const providerSeason = titleMatch?.seasons.find((s) => s.season === proposal.season);
+  if (!titleMatch || !providerSeason || providerSeason.episodes.length === 0) {
     return true;
   }
+  const rule = { ...proposal, id: 'proposal' };
+  const ruleFiles = files.map((f) => ({ id: f.id, path: f.rawPath, isVideo: f.isVideo }));
+  const splits = mergeSplits(
+    titleMatch.splits ?? [],
+    learnSplits(
+      toReleaseEntries(rule, ruleFiles),
+      proposal.torrentName,
+      providerSeason.episodes.length,
+    ),
+  );
   const knownEpisodes = new Set(providerSeason.episodes.map((e) => e.episode));
-  return llm.files.every((f) => f.episode === null || knownEpisodes.has(f.episode));
+  return expandRule(rule, ruleFiles, splits).every((m) => knownEpisodes.has(m.episode));
 }
 
 /**
@@ -105,6 +125,7 @@ export function proposeRule(
         source: 'auto',
         proposalReason: 'Queued: LLM extraction unavailable (no API key configured, or the call failed).',
         torrentName: torrent.rawNameAtIngest,
+        releaseNumbering: true,
       },
       tier: 'queue',
     };
@@ -112,7 +133,23 @@ export function proposeRule(
 
   const titleId = titleMatch?.titleId ?? null;
   const { exceptions, allCovered } = buildExceptions(files, llm);
-  const withinProvider = episodesWithinProvider(llm, titleMatch);
+  const base: RuleProposal = {
+    torrentHash: torrent.hash,
+    titleId,
+    season: llm.season,
+    numbering: 'manual',
+    sort: 'natural',
+    startEpisode: 1,
+    absoluteOffset: null,
+    exceptions,
+    confidence: QUEUE_CONFIDENCE,
+    source: 'auto',
+    proposalReason: null,
+    torrentName: torrent.rawNameAtIngest,
+    // The LLM is told to report the release's own numbers.
+    releaseNumbering: true,
+  };
+  const withinProvider = episodesWithinProvider(base, files, titleMatch);
 
   let tier: ProposalTier;
   let proposalReason: string;
@@ -135,18 +172,9 @@ export function proposeRule(
   }
 
   const proposal: RuleProposal = {
-    torrentHash: torrent.hash,
-    titleId,
-    season: llm.season,
-    numbering: 'manual',
-    sort: 'natural',
-    startEpisode: 1,
-    absoluteOffset: null,
-    exceptions,
+    ...base,
     confidence: tier === 'commit' ? COMMIT_CONFIDENCE : QUEUE_CONFIDENCE,
-    source: 'auto',
     proposalReason,
-    torrentName: torrent.rawNameAtIngest,
   };
 
   return { proposal, tier };

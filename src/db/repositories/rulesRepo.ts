@@ -27,6 +27,7 @@ function toRule(row: RuleRow): Rule {
     source: row.source,
     proposalReason: row.proposal_reason ?? null,
     torrentName: row.torrent_name ?? null,
+    releaseNumbering: row.release_numbering,
   };
 }
 
@@ -48,6 +49,13 @@ export async function getRuleByTorrentAndSeason(
   return row ? toRule(ruleRowSchema.parse(row)) : undefined;
 }
 
+export async function listRulesForTitle(titleId: string): Promise<Rule[]> {
+  const result = await pool.query('select * from rules where title_id = $1 order by created_at', [
+    titleId,
+  ]);
+  return result.rows.map((row) => toRule(ruleRowSchema.parse(row)));
+}
+
 export async function listRules(): Promise<Rule[]> {
   const result = await pool.query('select * from rules order by created_at');
   return result.rows.map((row) => toRule(ruleRowSchema.parse(row)));
@@ -67,8 +75,8 @@ export async function deleteRule(id: string): Promise<void> {
 
 export async function upsertRule(ruleData: Omit<Rule, 'id'>): Promise<Rule> {
   const result =   await pool.query(
-    `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, absolute_offset, exceptions, confidence, source, proposal_reason, torrent_name)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    `insert into rules (torrent_hash, title_id, season, numbering, sort, start_episode, absolute_offset, exceptions, confidence, source, proposal_reason, torrent_name, release_numbering)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      on conflict (torrent_hash, season)
      do update set
        title_id = excluded.title_id,
@@ -80,7 +88,8 @@ export async function upsertRule(ruleData: Omit<Rule, 'id'>): Promise<Rule> {
        confidence = excluded.confidence,
        source = excluded.source,
        proposal_reason = excluded.proposal_reason,
-       torrent_name = excluded.torrent_name
+       torrent_name = excluded.torrent_name,
+       release_numbering = excluded.release_numbering
        -- created_at is intentionally left unchanged: it records when the rule was first created
      returning *`,
     [
@@ -96,6 +105,7 @@ export async function upsertRule(ruleData: Omit<Rule, 'id'>): Promise<Rule> {
       ruleData.source,
       ruleData.proposalReason,
       ruleData.torrentName,
+      ruleData.releaseNumbering ?? false,
     ],
   );
   const row = result.rows[0];

@@ -52,7 +52,7 @@ export function buildStreams(
     const torrentDisplayName = file.torrentDisplayName ?? file.rawPath;
     streams.push({
       name: 'TorBox RU',
-      description: `${torrentDisplayName}\n${prettySize(file.size)}${lowConfidence ? ' ⚠' : ''}`,
+      description: `${torrentDisplayName}\n${mapping.part ? `Часть ${mapping.part} · ` : ''}${prettySize(file.size)}${lowConfidence ? ' ⚠' : ''}`,
       url: `${config.publicBase}/${config.addonToken}/play/${file.id}`,
       behaviorHints: {
         bingeGroup: `torbox-ru-${mapping.titleId}-${mapping.season}`,

@@ -36,7 +36,11 @@ export type FileRow = z.infer<typeof fileRowSchema>;
 
 export const ruleExceptionSchema = z.union([
   z.literal('ignore'),
-  z.object({ season: z.number().int(), episode: z.number().int() }),
+  z.object({
+    season: z.number().int(),
+    episode: z.number().int(),
+    part: z.number().int().optional(),
+  }),
 ]);
 
 export const ruleNumberingSchema = z.enum(['sequential', 'parsed', 'continuous', 'manual']);
@@ -57,6 +61,7 @@ export const ruleRowSchema = z.object({
   source: ruleSourceSchema,
   proposal_reason: z.string().nullable().optional(),
   torrent_name: z.string().nullable().optional(),
+  release_numbering: z.boolean(),
   created_at: z.date(),
 });
 export type RuleRow = z.infer<typeof ruleRowSchema>;
@@ -67,8 +72,19 @@ export const mappingRowSchema = z.object({
   season: z.number().int(),
   episode: z.number().int(),
   rule_id: z.string().nullable(),
+  part: z.number().int().nullable(),
 });
 export type MappingRow = z.infer<typeof mappingRowSchema>;
+
+export const seasonSplitRowSchema = z.object({
+  title_id: z.string(),
+  season: z.number().int(),
+  episode: z.number().int(),
+  parts: z.number().int(),
+  separate: z.boolean(),
+  source: z.enum(['auto', 'manual']),
+});
+export type SeasonSplitRow = z.infer<typeof seasonSplitRowSchema>;
 
 export const titleRowSchema = z.object({
   id: z.string(),

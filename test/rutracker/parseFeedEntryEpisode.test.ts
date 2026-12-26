@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { parseFeedEntrySeasonEpisode } from '../../src/rutracker/parseFeedEntryEpisode.js';
+import {
+  parseFeedEntrySeasonEpisode,
+  splitsFromFeedTitle,
+} from '../../src/rutracker/parseFeedEntryEpisode.js';
 
 describe('parseFeedEntrySeasonEpisode', () => {
   it('extracts season and episode from "N сезон: M выпуск" (real feed data)', () => {
@@ -31,5 +34,32 @@ describe('parseFeedEntrySeasonEpisode', () => {
       season: null,
       episode: null,
     });
+  });
+
+  it('reports the part of a split episode', () => {
+    expect(
+      parseFeedEntrySeasonEpisode('Ставка на любовь 3 сезон: 9 выпуск 2 часть [2026, WEBRip]'),
+    ).toEqual({ season: 3, episode: 9, part: { from: 2, to: 2 } });
+  });
+
+  it.each([
+    'Ставка на любовь 3 сезон 1-12 выпуск из 12 [2026]',
+    'Ставка на любовь (3 сезон: 1-12 выпуски из 12) [2026]',
+    'Ставка на любовь 3 сезон: серии 1-12 из 12 [2026]',
+    'Ставка на любовь 3 сезон 12 из 12 выпуск [2026, реалити, WEBRip, 1080p]',
+  ])('recognises a pack: %s', (title) => {
+    expect(parseFeedEntrySeasonEpisode(title)).toEqual({ season: 3, episode: 12, isPack: true });
+  });
+});
+
+describe('splitsFromFeedTitle', () => {
+  it('learns a split from a single part', () => {
+    expect(splitsFromFeedTitle('Ставка на любовь 3 сезон: 9 выпуск 1 часть [2026]')).toEqual([
+      { season: 3, episode: 9, parts: 2, separate: true },
+    ]);
+  });
+
+  it('learns nothing from an ordinary title', () => {
+    expect(splitsFromFeedTitle('Ставка на любовь 3 сезон: 10 выпуск [2026]')).toEqual([]);
   });
 });

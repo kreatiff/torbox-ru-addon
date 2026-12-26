@@ -37,8 +37,10 @@ import {
 import { logActivity } from '../db/repositories/activityLogRepo.js';
 import { proposeRule } from '../resolve/proposeRule.js';
 import { upsertRule } from '../db/repositories/rulesRepo.js';
-import { rebuildAllMappings, rebuildMappingsForRule } from './materialize.js';
+import { listSplitsForTitle } from '../db/repositories/seasonSplitsRepo.js';
+import { rebuildAllMappings, rebuildMappingsForRule, recordLearnedSplits } from './materialize.js';
 import { isVideoFile } from './isVideoFile.js';
+import type { ProviderSeasonRow } from '../db/schema.types.js';
 import type { TitleMatch } from '../resolve/confidence.js';
 import {
   fetchExternalIds,
@@ -47,7 +49,7 @@ import {
   type TmdbSearchResult,
 } from '../metadata/tmdb.js';
 import { extractEpisodes, type LlmExtraction } from '../llm/opencodeZen.js';
-import { fetchFeed, matchEntries } from '../rutracker/index.js';
+import { fetchFeed, matchEntries, splitsFromFeedTitle } from '../rutracker/index.js';
 
 export interface IngestSummary {
   webdavRefreshed: boolean;
@@ -191,6 +193,19 @@ async function toTitleMatch(title: Title, season: number): Promise<TitleMatch> {
     nameRu: title.nameRu,
     nameEn: title.nameEn,
     seasons: tmdbSeasons,
+    splits: await listSplitsForTitle(title.id),
+  };
+}
+
+// An airing season keeps gaining episodes on TMDB, and a proposal checked
+// against last month's list gets queued for no reason.
+const PROVIDER_SEASON_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function toProviderSeason(row: ProviderSeasonRow): TitleMatch['seasons'][number] {
+  return {
+    season: row.season,
+    episode_count: row.episode_count,
+    episodes: row.episodes.map((e) => ({ episode: e.episode, air_date: e.air_date ?? null })),
   };
 }
 
@@ -203,17 +218,8 @@ async function fetchTmdbSeason(
     return [];
   }
   const cached = await getProviderSeason(titleId, season, 'tmdb');
-  if (cached) {
-    return [
-      {
-        season: cached.season,
-        episode_count: cached.episode_count,
-        episodes: cached.episodes.map((e) => ({
-          episode: e.episode,
-          air_date: e.air_date ?? null,
-        })),
-      },
-    ];
+  if (cached && Date.now() - cached.fetched_at.getTime() < PROVIDER_SEASON_MAX_AGE_MS) {
+    return [toProviderSeason(cached)];
   }
   try {
     const episodes = await fetchSeasonDetails(tmdbId, season);
@@ -225,16 +231,7 @@ async function fetchTmdbSeason(
         episode_count: episodes.length,
         episodes: episodes.map((e) => ({ episode: e.episode, air_date: e.air_date ?? null })),
       });
-      return [
-        {
-          season: saved.season,
-          episode_count: saved.episode_count,
-          episodes: saved.episodes.map((e) => ({
-            episode: e.episode,
-            air_date: e.air_date ?? null,
-          })),
-        },
-      ];
+      return [toProviderSeason(saved)];
     }
   } catch (err) {
     logger.warn(
@@ -242,7 +239,7 @@ async function fetchTmdbSeason(
       'Failed to fetch TMDB season for auto-proposed title',
     );
   }
-  return [];
+  return cached ? [toProviderSeason(cached)] : [];
 }
 
 /**
@@ -284,6 +281,11 @@ async function pollFeed(): Promise<{ feedEntriesMatched: number; feedEntriesNew:
       url: entry.url,
       lastUpdated: entry.updatedAt,
     });
+    if (titleId !== null) {
+      // The feed often shows "9 выпуск 1 часть" before anything is
+      // downloaded; knowing early keeps the next episodes' numbers right.
+      await recordLearnedSplits(titleId, splitsFromFeedTitle(entry.rawTitle));
+    }
   }
 
   // Discord notification: reuses notified_at exactly as designed (see the
